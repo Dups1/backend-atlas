@@ -45,6 +45,27 @@ console.log('B2 config:', {
 });
 
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
+const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.replace(/\/$/, '') : '';
+const GROQ_MODEL = process.env.GROQ_MODEL || '';
+
+function validarConfigGroq() {
+  const errores = [];
+
+  if (!GROQ_BASE_URL) {
+    errores.push('GROQ_BASE_URL');
+  }
+
+  if (!GROQ_MODEL) {
+    errores.push('GROQ_MODEL');
+  }
+
+  if (errores.length > 0) {
+    throw new Error(`Faltan variables obligatorias de Groq: ${errores.join(', ')}`);
+  }
+}
+
+validarConfigGroq();
 
 const firebaseAuthUrl = (path) => {
   if (!FIREBASE_API_KEY) return '';
@@ -79,6 +100,50 @@ function nombreVisibleUsuario(doc) {
   if (n) return n;
   if (doc.email) return String(doc.email);
   return null;
+}
+
+function extraerTextoTranscripcionGroq(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const texto = payload.text != null ? String(payload.text).trim() : '';
+  if (texto) return texto;
+
+  const segmentos = payload.segments;
+  if (!Array.isArray(segmentos)) return '';
+
+  return segmentos
+    .map((segmento) => {
+      if (!segmento || typeof segmento !== 'object') return '';
+      return segmento.text != null ? String(segmento.text).trim() : '';
+    })
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+}
+
+function extraerMensajeErrorGroq(body, statusCode) {
+  try {
+    const decoded = JSON.parse(body);
+    if (decoded && typeof decoded === 'object') {
+      if (typeof decoded.error === 'string' && decoded.error.trim()) {
+        return `Groq ${statusCode}: ${decoded.error.trim()}`;
+      }
+
+      const error = decoded.error;
+      if (error && typeof error === 'object') {
+        const mensaje = error.message ?? error.detail ?? error.code;
+        if (mensaje != null && String(mensaje).trim()) {
+          return `Groq ${statusCode}: ${String(mensaje).trim()}`;
+        }
+      }
+
+      if (typeof decoded.message === 'string' && decoded.message.trim()) {
+        return `Groq ${statusCode}: ${decoded.message.trim()}`;
+      }
+    }
+  } catch (_) {}
+
+  const texto = String(body ?? '').trim();
+  return texto ? `Groq ${statusCode}: ${texto}` : `Groq ${statusCode}`;
 }
 
 // =============================================================================
@@ -915,6 +980,62 @@ app.post('/firebase/:coleccion/batch', async (req, res) => {
 // Estado del backend
 app.get('/status', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// --- Laboratorio (transcripcion por backend + Groq) ---
+
+app.post('/laboratorio/transcribir', authenticateToken, upload.single('file'), async (req, res) => {
+  try {
+    if (!GROQ_API_KEY) {
+      return res.status(500).json({ error: 'Falta GROQ_API_KEY' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'No se recibio archivo' });
+    }
+    if (typeof FormData === 'undefined' || typeof Blob === 'undefined') {
+      return res.status(500).json({ error: 'El runtime no soporta subida multipart hacia Groq' });
+    }
+
+    const formData = new FormData();
+    formData.append(
+      'file',
+      new Blob([req.file.buffer], { type: req.file.mimetype || 'application/octet-stream' }),
+      req.file.originalname || 'audio.wav',
+    );
+    formData.append('model', GROQ_MODEL);
+    formData.append('temperature', '0');
+    formData.append('response_format', 'verbose_json');
+
+    const groqResponse = await fetch(`${GROQ_BASE_URL}/audio/transcriptions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+      },
+      body: formData,
+    });
+
+    const responseText = await groqResponse.text();
+    if (!groqResponse.ok) {
+      return res.status(groqResponse.status).json({
+        error: extraerMensajeErrorGroq(responseText, groqResponse.status),
+      });
+    }
+
+    let decoded;
+    try {
+      decoded = JSON.parse(responseText);
+    } catch (err) {
+      return res.status(502).json({ error: 'Respuesta invalida de Groq' });
+    }
+
+    res.json({
+      text: extraerTextoTranscripcionGroq(decoded),
+      model: GROQ_MODEL,
+    });
+  } catch (err) {
+    console.error('laboratorio/transcribir', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // --- Rutas Backblaze B2 ---
