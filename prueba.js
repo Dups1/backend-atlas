@@ -51,7 +51,7 @@ const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.repl
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
 const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
 const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
-const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-3.5-flash';
+const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-2.5-flash';
 
 function validarConfigGroq() {
   const errores = [];
