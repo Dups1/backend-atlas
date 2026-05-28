@@ -4,6 +4,7 @@ const express = require('express');
 const admin = require('firebase-admin');
 const cors = require('cors');
 const multer = require('multer');
+const { GoogleAuth } = require('google-auth-library');
 const { S3Client, PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { RtcTokenBuilder, RtcRole } = require('agora-access-token');
@@ -48,6 +49,9 @@ const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.replace(/\/$/, '') : '';
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
+const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
+const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
+const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-2.0-flash';
 
 function validarConfigGroq() {
   const errores = [];
@@ -130,6 +134,61 @@ function extraerMensajeErrorGroq(body, statusCode) {
 
       const error = decoded.error;
       if (error && typeof error === 'object') {
+
+function extraerTextoVertex(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+
+  const textoDirecto = payload.text != null ? String(payload.text).trim() : '';
+  if (textoDirecto) return textoDirecto;
+
+  const respuesta = payload.answer != null ? String(payload.answer).trim() : '';
+  if (respuesta) return respuesta;
+
+  const candidates = payload.candidates;
+  if (!Array.isArray(candidates)) return '';
+
+  const buffer = [];
+  candidates.forEach((candidate) => {
+    if (!candidate || typeof candidate !== 'object') return;
+    const content = candidate.content;
+    if (!content || typeof content !== 'object') return;
+    const parts = content.parts;
+    if (!Array.isArray(parts)) return;
+
+    parts.forEach((part) => {
+      if (!part || typeof part !== 'object') return;
+      const texto = part.text != null ? String(part.text).trim() : '';
+      if (texto) buffer.push(texto);
+    });
+  });
+
+  return buffer.join(' ').trim();
+}
+
+function extraerMensajeErrorVertex(body, statusCode) {
+  try {
+    const decoded = JSON.parse(body);
+    if (decoded && typeof decoded === 'object') {
+      if (typeof decoded.error === 'string' && decoded.error.trim()) {
+        return `Vertex ${statusCode}: ${decoded.error.trim()}`;
+      }
+
+      const error = decoded.error;
+      if (error && typeof error === 'object') {
+        const mensaje = error.message ?? error.detail ?? error.code;
+        if (mensaje != null && String(mensaje).trim()) {
+          return `Vertex ${statusCode}: ${String(mensaje).trim()}`;
+        }
+      }
+
+      if (typeof decoded.message === 'string' && decoded.message.trim()) {
+        return `Vertex ${statusCode}: ${decoded.message.trim()}`;
+      }
+    }
+  } catch (_) {}
+
+  return `Vertex ${statusCode}: ${body.trim()}`;
+}
         const mensaje = error.message ?? error.detail ?? error.code;
         if (mensaje != null && String(mensaje).trim()) {
           return `Groq ${statusCode}: ${String(mensaje).trim()}`;
@@ -983,6 +1042,86 @@ app.get('/status', (req, res) => {
 });
 
 // --- Laboratorio (transcripcion por backend + Groq) ---
+
+app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
+  try {
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt) {
+      return res.status(400).json({ error: 'Se requiere prompt' });
+    }
+
+    if (!VERTEX_PROJECT_ID) {
+      return res.status(500).json({ error: 'Falta VERTEX_PROJECT_ID o project_id en FIREBASE_SERVICE_ACCOUNT' });
+    }
+
+    const systemInstruction = typeof req.body?.systemInstruction === 'string' && req.body.systemInstruction.trim()
+      ? req.body.systemInstruction.trim()
+      : 'Eres el agente de modo enigma de Atlas. Responde en espanol, breve, claro y accionable.';
+
+    const temperature = typeof req.body?.temperature === 'number' ? req.body.temperature : 0.2;
+    const maxOutputTokens = typeof req.body?.maxOutputTokens === 'number' ? req.body.maxOutputTokens : 512;
+
+    const auth = new GoogleAuth({
+      credentials: serviceAccount,
+      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    });
+    const client = await auth.getClient();
+    const accessToken = await client.getAccessToken();
+    const token = typeof accessToken === 'string' ? accessToken : accessToken?.token;
+
+    if (!token) {
+      return res.status(500).json({ error: 'No se pudo obtener un token de Vertex' });
+    }
+
+    const endpoint = `https://${VERTEX_LOCATION}-aiplatform.googleapis.com/v1/projects/${VERTEX_PROJECT_ID}/locations/${VERTEX_LOCATION}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
+    const vertexResponse = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: prompt }],
+          },
+        ],
+        systemInstruction: {
+          parts: [{ text: systemInstruction }],
+        },
+        generationConfig: {
+          temperature,
+          maxOutputTokens,
+        },
+      }),
+    });
+
+    const responseText = await vertexResponse.text();
+    if (!vertexResponse.ok) {
+      return res.status(vertexResponse.status).json({
+        error: extraerMensajeErrorVertex(responseText, vertexResponse.status),
+      });
+    }
+
+    let decoded;
+    try {
+      decoded = JSON.parse(responseText);
+    } catch (err) {
+      return res.status(502).json({ error: 'Respuesta invalida de Vertex' });
+    }
+
+    res.json({
+      text: extraerTextoVertex(decoded),
+      model: VERTEX_MODEL,
+      location: VERTEX_LOCATION,
+      projectId: VERTEX_PROJECT_ID,
+    });
+  } catch (err) {
+    console.error('laboratorio/vertex', err);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/laboratorio/transcribir', authenticateToken, upload.single('file'), async (req, res) => {
   try {
