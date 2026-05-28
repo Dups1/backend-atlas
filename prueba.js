@@ -1050,12 +1050,19 @@ function generarRespuestaLocal(prompt, systemInstruction) {
 
 app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
   try {
+    console.log('\n========== [VERTEX] NUEVA SOLICITUD ==========');
+    console.log('[VERTEX] UID:', req.firebaseUid);
+    console.log('[VERTEX] Body recibido:', JSON.stringify(req.body));
+    
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) {
+      console.log('[VERTEX] ❌ Prompt vacío');
       return res.status(400).json({ error: 'Se requiere prompt' });
     }
+    console.log('[VERTEX] ✓ Prompt:', prompt.substring(0, 50) + (prompt.length > 50 ? '...' : ''));
 
     if (!VERTEX_PROJECT_ID) {
+      console.log('[VERTEX] ❌ Falta VERTEX_PROJECT_ID');
       return res.status(500).json({ error: 'Falta VERTEX_PROJECT_ID o project_id en FIREBASE_SERVICE_ACCOUNT' });
     }
 
@@ -1066,20 +1073,32 @@ app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
     const temperature = typeof req.body?.temperature === 'number' ? req.body.temperature : 0.2;
     const maxOutputTokens = typeof req.body?.maxOutputTokens === 'number' ? req.body.maxOutputTokens : 512;
 
+    console.log('[VERTEX] ✓ System Instruction cargada');
+    console.log('[VERTEX] ✓ Temperature:', temperature);
+    console.log('[VERTEX] ✓ MaxOutputTokens:', maxOutputTokens);
+
     const auth = new GoogleAuth({
       credentials: serviceAccount,
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
     });
+    console.log('[VERTEX] ✓ GoogleAuth inicializado');
+    
     const client = await auth.getClient();
+    console.log('[VERTEX] ✓ Client obtenido');
+    
     const accessToken = await client.getAccessToken();
+    console.log('[VERTEX] ✓ Access token generado');
+    
     const token = typeof accessToken === 'string' ? accessToken : accessToken?.token;
 
     if (!token) {
+      console.log('[VERTEX] ❌ Token vacío');
       return res.status(500).json({ error: 'No se pudo obtener un token de Vertex' });
     }
+    console.log('[VERTEX] ✓ Token válido (length:', token.length, ')');
 
     // Log de diagnóstico detallado
-    console.log('[Vertex] Configuración:', {
+    console.log('[VERTEX] ✓ Configuración:', {
       project: VERTEX_PROJECT_ID,
       location: VERTEX_LOCATION,
       model: VERTEX_MODEL,
@@ -1089,8 +1108,8 @@ app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
 
     const endpoint = `https://${VERTEX_LOCATION}-aiplatform.googleapis.com/v1/projects/${VERTEX_PROJECT_ID}/locations/${VERTEX_LOCATION}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
     
-    console.log('[Vertex] Endpoint:', endpoint);
-    console.log('[Vertex] Enviando solicitud...');
+    console.log('[VERTEX] ✓ Endpoint:', endpoint);
+    console.log('[VERTEX] 🔄 Enviando solicitud a Vertex...');
 
     const vertexResponse = await fetch(endpoint, {
       method: 'POST',
@@ -1117,18 +1136,23 @@ app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
 
     const responseText = await vertexResponse.text();
     
-    console.log('[Vertex] Status:', vertexResponse.status);
+    console.log('[VERTEX] ✓ Respuesta recibida');
+    console.log('[VERTEX] ✓ Status:', vertexResponse.status);
+    console.log('[VERTEX] ✓ Headers:', Object.fromEntries(vertexResponse.headers));
+    
     if (!vertexResponse.ok) {
-      console.log('[Vertex] Error response:', responseText.substring(0, 500));
+      console.log('[VERTEX] ⚠️  Respuesta no OK');
+      console.log('[VERTEX] ⚠️  Primer 1000 chars:', responseText.substring(0, 1000));
     }
 
     // 403: Permisos insuficientes
     if (vertexResponse.status === 403) {
-      console.error('🚨 VERTEX 403: Permiso denegado', {
+      console.error('🚨 [VERTEX] 403: Permiso denegado', {
         endpoint,
         serviceAccount: serviceAccount?.client_email,
-        mensaje: responseText,
+        mensaje: responseText.substring(0, 500),
       });
+      console.log('[VERTEX] ❌ Retornando 403');
       return res.status(403).json({
         error: 'Permiso denegado (403)',
         details: JSON.parse(responseText),
@@ -1141,7 +1165,8 @@ app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
         try { return JSON.parse(responseText); } catch (_) { return { message: responseText }; }
       })();
       
-      console.error(`[Vertex] Error ${vertexResponse.status}:`, errorObj);
+      console.error(`[VERTEX] ❌ Error ${vertexResponse.status}:`, errorObj);
+      console.log('[VERTEX] Retornando error:', vertexResponse.status);
       
       return res.status(vertexResponse.status).json({
         error: extraerMensajeErrorVertex(responseText, vertexResponse.status),
@@ -1152,20 +1177,28 @@ app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
     let decoded;
     try {
       decoded = JSON.parse(responseText);
+      console.log('[VERTEX] ✓ Respuesta parseada');
     } catch (err) {
+      console.error('[VERTEX] ❌ Error al parsear JSON:', err);
+      console.log('[VERTEX] Primer 500 chars del response:', responseText.substring(0, 500));
       return res.status(502).json({ error: 'Respuesta invalida de Vertex' });
     }
 
-    console.log('[Vertex] ✅ Éxito');
+    const textoExtraido = extraerTextoVertex(decoded);
+    console.log('[VERTEX] ✓ Texto extraído (length:', textoExtraido.length, ')');
+    console.log('[VERTEX] 🎉 Éxito - Retornando respuesta');
+    
     res.json({
-      text: extraerTextoVertex(decoded),
+      text: textoExtraido,
       model: VERTEX_MODEL,
       location: VERTEX_LOCATION,
       projectId: VERTEX_PROJECT_ID,
       fallback: false,
     });
+    console.log('[VERTEX] ========== FIN SOLICITUD ==========\n');
   } catch (err) {
-    console.error('❌ laboratorio/vertex - Excepción:', err.message);
+    console.error('❌ [VERTEX] Excepción:', err.message);
+    console.error('[VERTEX] Stack:', err.stack);
     return res.status(500).json({ error: err.message });
   }
 });
