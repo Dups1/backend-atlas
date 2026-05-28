@@ -51,7 +51,7 @@ const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.repl
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
 const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
 const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
-const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-2.0-flash';
+const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-3.5-flash';
 
 function validarConfigGroq() {
   const errores = [];
@@ -134,6 +134,95 @@ function extraerMensajeErrorGroq(body, statusCode) {
 
       const error = decoded.error;
       if (error && typeof error === 'object') {
+        const mensaje = error.message ?? error.detail ?? error.code;
+        if (mensaje != null && String(mensaje).trim()) {
+          return `Groq ${statusCode}: ${String(mensaje).trim()}`;
+        }
+      }
+
+      if (typeof decoded.message === 'string' && decoded.message.trim()) {
+        return `Groq ${statusCode}: ${decoded.message.trim()}`;
+      }
+    }
+  } catch (_) {}
+
+  const texto = String(body ?? '').trim();
+  return texto ? `Groq ${statusCode}: ${texto}` : `Groq ${statusCode}`;
+}
+
+// =============================================================================
+// LLAMADAS DE VOZ (Agora token + Firestore + FCM): toda la logica de negocio aqui.
+// El cliente Flutter solo: motor RTC, permisos, UI y lectura Firestore.
+// =============================================================================
+const { FieldValue } = require('firebase-admin/firestore');
+
+const AGORA_APP_ID = process.env.AGORA_APP_ID || '';
+const AGORA_APP_CERTIFICATE = process.env.AGORA_APP_CERTIFICATE || '';
+
+const EST_LLAMADA = {
+  RINGING: 'ringing',
+  ACCEPTED: 'accepted',
+  REJECTED: 'rejected',
+  ENDED: 'ended',
+  MISSED: 'missed',
+  BUSY: 'busy',
+};
+
+function uidAgoraDesdeFirebaseUid(firebaseUid) {
+  const buf = crypto.createHash('sha256').update(String(firebaseUid), 'utf8').digest();
+  const u = buf.readUInt32BE(0);
+  return u === 0 ? 1 : u;
+}
+
+function validarNombreCanal(canal) {
+  const c = String(canal ?? '').trim();
+  if (!c || c.length > 63) {
+    const err = new Error('canal invalido o vacio (max 63 caracteres)');
+    err.code = 'BAD_CANAL';
+    throw err;
+  }
+  return c;
+}
+
+function normalizarExpiraSegundos(val) {
+  if (val === undefined || val === null) return 3600;
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    const err = new Error('expiraEnSegundos debe ser un numero finito');
+    err.code = 'BAD_EXP';
+    throw err;
+  }
+  if (n <= 0) {
+    const err = new Error('expiraEnSegundos debe ser > 0 (minimo aplicado en token: 60 s)');
+    err.code = 'BAD_EXP';
+    throw err;
+  }
+  return Math.min(Math.max(Math.floor(n), 60), 86400);
+}
+
+function construirTokenRtc(canal, firebaseUid, expiraEnSegundos) {
+  if (!AGORA_APP_ID || !AGORA_APP_CERTIFICATE) {
+    const err = new Error('Faltan AGORA_APP_ID o AGORA_APP_CERTIFICATE en el servidor');
+    err.code = 'AGORA_ENV';
+    throw err;
+  }
+  const c = validarNombreCanal(canal);
+  const uidAgora = uidAgoraDesdeFirebaseUid(firebaseUid);
+  const expSeg =
+    expiraEnSegundos === undefined || expiraEnSegundos === null
+      ? 3600
+      : normalizarExpiraSegundos(expiraEnSegundos);
+  const privilegeExpiredTs = Math.floor(Date.now() / 1000) + expSeg;
+  const token = RtcTokenBuilder.buildTokenWithUid(
+    AGORA_APP_ID,
+    AGORA_APP_CERTIFICATE,
+    c,
+    uidAgora,
+    RtcRole.PUBLISHER,
+    privilegeExpiredTs,
+  );
+  return { token, uidAgora, privilegeExpiredTs, canal: c };
+}
 
 function extraerTextoVertex(payload) {
   if (!payload || typeof payload !== 'object') return '';
@@ -188,101 +277,6 @@ function extraerMensajeErrorVertex(body, statusCode) {
   } catch (_) {}
 
   return `Vertex ${statusCode}: ${body.trim()}`;
-}
-        const mensaje = error.message ?? error.detail ?? error.code;
-        if (mensaje != null && String(mensaje).trim()) {
-          return `Groq ${statusCode}: ${String(mensaje).trim()}`;
-        }
-      }
-
-      if (typeof decoded.message === 'string' && decoded.message.trim()) {
-        return `Groq ${statusCode}: ${decoded.message.trim()}`;
-      }
-    }
-  } catch (_) {}
-
-  const texto = String(body ?? '').trim();
-  return texto ? `Groq ${statusCode}: ${texto}` : `Groq ${statusCode}`;
-}
-
-// =============================================================================
-// LLAMADAS DE VOZ (Agora token + Firestore + FCM): toda la logica de negocio aqui.
-// El cliente Flutter solo: motor RTC, permisos, UI y lectura Firestore.
-// =============================================================================
-const { FieldValue } = require('firebase-admin/firestore');
-
-const AGORA_APP_ID = process.env.AGORA_APP_ID || '';
-const AGORA_APP_CERTIFICATE = process.env.AGORA_APP_CERTIFICATE || '';
-
-const EST_LLAMADA = {
-  RINGING: 'ringing',
-  ACCEPTED: 'accepted',
-  REJECTED: 'rejected',
-  ENDED: 'ended',
-  MISSED: 'missed',
-  BUSY: 'busy',
-};
-
-/** UID Agora uint32 estable: primeros 4 bytes de SHA-256(UID Firebase). Misma logica en Flutter. */
-function uidAgoraDesdeFirebaseUid(firebaseUid) {
-  const buf = crypto.createHash('sha256').update(String(firebaseUid), 'utf8').digest();
-  const u = buf.readUInt32BE(0);
-  return u === 0 ? 1 : u;
-}
-
-/** Nombre de canal Agora (reglas Agora: longitud y caracteres). */
-function validarNombreCanal(canal) {
-  const c = String(canal ?? '').trim();
-  if (!c || c.length > 63) {
-    const err = new Error('canal invalido o vacio (max 63 caracteres)');
-    err.code = 'BAD_CANAL';
-    throw err;
-  }
-  return c;
-}
-
-/**
- * Segundos hasta expiracion del privilegio en token (60..86400).
- * undefined/null -> 3600. Valores no finitos o <= 0 -> error (sin sustituir por 3600 en silencio).
- */
-function normalizarExpiraSegundos(val) {
-  if (val === undefined || val === null) return 3600;
-  const n = Number(val);
-  if (!Number.isFinite(n)) {
-    const err = new Error('expiraEnSegundos debe ser un numero finito');
-    err.code = 'BAD_EXP';
-    throw err;
-  }
-  if (n <= 0) {
-    const err = new Error('expiraEnSegundos debe ser > 0 (minimo aplicado en token: 60 s)');
-    err.code = 'BAD_EXP';
-    throw err;
-  }
-  return Math.min(Math.max(Math.floor(n), 60), 86400);
-}
-
-function construirTokenRtc(canal, firebaseUid, expiraEnSegundos) {
-  if (!AGORA_APP_ID || !AGORA_APP_CERTIFICATE) {
-    const err = new Error('Faltan AGORA_APP_ID o AGORA_APP_CERTIFICATE en el servidor');
-    err.code = 'AGORA_ENV';
-    throw err;
-  }
-  const c = validarNombreCanal(canal);
-  const uidAgora = uidAgoraDesdeFirebaseUid(firebaseUid);
-  const expSeg =
-    expiraEnSegundos === undefined || expiraEnSegundos === null
-      ? 3600
-      : normalizarExpiraSegundos(expiraEnSegundos);
-  const privilegeExpiredTs = Math.floor(Date.now() / 1000) + expSeg;
-  const token = RtcTokenBuilder.buildTokenWithUid(
-    AGORA_APP_ID,
-    AGORA_APP_CERTIFICATE,
-    c,
-    uidAgora,
-    RtcRole.PUBLISHER,
-    privilegeExpiredTs,
-  );
-  return { token, uidAgora, privilegeExpiredTs, canal: c };
 }
 
 /** Quita idLlamadaActiva en presencia de ambos participantes (Admin SDK). */
