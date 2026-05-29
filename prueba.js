@@ -33,7 +33,7 @@ const s3 = new S3Client({
   },
   forcePathStyle: true,
 });
-// hola
+
 const B2_BUCKET = process.env.B2_BUCKET_NAME;
 const B2_PUBLIC_BASE_URL = process.env.B2_PUBLIC_BASE_URL?.replace(/\/$/, '') ?? '';
 const upload = multer({ storage: multer.memoryStorage() });
