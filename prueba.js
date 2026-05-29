@@ -50,7 +50,7 @@ const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.replace(/\/$/, '') : '';
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
 const FACTURAPI_API_KEY = process.env.FACTURAPI_API_KEY || process.env.FACTURAPI_SECRET_KEY || '';
-const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || '').replace(/\/$/, '');
+const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.facturapi.io/v2').replace(/\/$/, '');
 const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
 const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
 const VERTEX_MODEL = process.env.VERTEX_MODEL || '';
@@ -1107,44 +1107,9 @@ app.get('/facturacion/facturapi/estado', authenticateToken, ensureFacturapiConfi
 app.post('/facturacion/facturapi/facturas', authenticateToken, ensureFacturapiConfig, async (req, res) => {
   try {
     const payload = req.body && typeof req.body === 'object' ? req.body : {};
-
-    // Normalizar items y tratar de enriquecer `product` desde `productId` si está disponible
-    const items = Array.isArray(payload.items) ? payload.items : [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (!it || typeof it !== 'object') continue;
-      if (!it.product && it.productId) {
-        try {
-          const prodRef = db.collection('productos').doc(String(it.productId));
-          const prodSnap = await prodRef.get();
-          if (prodSnap.exists) {
-            const p = prodSnap.data() || {};
-            // Mapear campos comunes para enviarlos como `product` a Facturapi
-            it.product = {
-              name: p.nombre || p.name || '',
-              sku: p.sku || p.codigo || undefined,
-              price: p.precio != null ? p.precio : p.price != null ? p.price : undefined,
-            };
-          }
-        } catch (e) {
-          console.warn('No se pudo enriquecer producto', it.productId, e.message || e);
-        }
-      }
-    }
-
-    // Validación simple: Facturapi exige `items[].product`
-    const missing = [];
-    items.forEach((it, idx) => {
-      if (!it || !it.product) missing.push(`items.${idx}.product`);
-    });
-    if (missing.length > 0) {
-      const path = missing[0];
-      return res.status(400).json({ message: `\"${path}\" is required`, status: 400, path, ok: false, statusCode: 400 });
-    }
-
     const respuesta = await facturapiRequest('/invoices', {
       method: 'POST',
-      body: { ...payload, items },
+      body: payload,
     });
 
     return res.status(respuesta.status).json(respuesta.payload);
