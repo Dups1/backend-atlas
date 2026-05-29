@@ -143,6 +143,35 @@ async function facturapiRequest(path, options = {}) {
   return { ok: response.ok, status: response.status, payload };
 }
 
+async function facturapiBinaryRequest(path, options = {}) {
+  if (!globalThis.fetch) {
+    throw new Error('Este entorno de Node no soporta fetch global');
+  }
+
+  const url = `${FACTURAPI_BASE_URL}${path}`;
+  const headers = {
+    Authorization: `Bearer ${FACTURAPI_API_KEY}`,
+    ...(options.headers || {}),
+  };
+
+  const response = await globalThis.fetch(url, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const contentType = response.headers.get('content-type') || 'application/octet-stream';
+  const arrayBuffer = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    contentType,
+    buffer,
+  };
+}
+
 async function authenticateToken(req, res, next) {
   const auth = req.headers['authorization'];
   if (!auth || !auth.toString().startsWith('Bearer ')) {
@@ -1162,6 +1191,40 @@ app.get('/facturacion/facturapi/facturas/:id', authenticateToken, ensureFacturap
   try {
     const respuesta = await facturapiRequest(`/invoices/${encodeURIComponent(req.params.id)}`);
     return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/facturacion/facturapi/facturas/:id/pdf', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const respuesta = await facturapiBinaryRequest(`/invoices/${encodeURIComponent(req.params.id)}/pdf`, {
+      headers: {
+        Accept: 'application/pdf',
+      },
+    });
+
+    res.status(respuesta.status);
+    res.setHeader('Content-Type', respuesta.contentType);
+    res.setHeader('Content-Length', respuesta.buffer.length);
+    return res.send(respuesta.buffer);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/facturacion/facturapi/facturas/:id/xml', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const respuesta = await facturapiBinaryRequest(`/invoices/${encodeURIComponent(req.params.id)}/xml`, {
+      headers: {
+        Accept: 'application/xml, text/xml, text/plain;q=0.9',
+      },
+    });
+
+    res.status(respuesta.status);
+    res.setHeader('Content-Type', respuesta.contentType);
+    res.setHeader('Content-Length', respuesta.buffer.length);
+    return res.send(respuesta.buffer);
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
