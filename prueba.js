@@ -950,6 +950,199 @@ app.post('/mensajes/conversaciones/:conversationId', authenticateToken, async (r
   }
 });
 
+// --- Reservaciones y relacion cliente-trabajador ---
+
+// La relacion existe si hay al menos una reservacion entre el cliente y el trabajador.
+async function existeRelacionClienteTrabajador(clienteUid, trabajadorUid) {
+  const snap = await db
+    .collection('reservaciones')
+    .where('clienteUid', '==', clienteUid)
+    .where('trabajadorUid', '==', trabajadorUid)
+    .limit(1)
+    .get();
+  return !snap.empty;
+}
+
+// El cliente crea una reservacion hacia un trabajador. Con esto queda establecida la relacion.
+app.post('/reservaciones', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const body = req.body || {};
+  const trabajadorUid = typeof body.trabajadorUid === 'string' ? body.trabajadorUid.trim() : '';
+  if (!trabajadorUid) {
+    return res.status(400).json({ error: 'trabajadorUid es obligatorio' });
+  }
+  if (trabajadorUid === meUid) {
+    return res.status(400).json({ error: 'No puedes reservarte a ti mismo' });
+  }
+
+  try {
+    const [yo, trabajador] = await Promise.all([
+      fetchUsuarioDoc(meUid),
+      fetchUsuarioDoc(trabajadorUid),
+    ]);
+    if (!yo) return res.status(404).json({ error: 'Tu usuario no existe en usuarios' });
+    if (!trabajador) return res.status(404).json({ error: 'Trabajador no encontrado' });
+    if (normalizeRol(yo.rol) !== 'cliente') {
+      return res.status(403).json({ error: 'Solo un cliente puede crear reservaciones' });
+    }
+    if (normalizeRol(trabajador.rol) !== 'trabajador') {
+      return res.status(403).json({ error: 'El destino no es un trabajador' });
+    }
+
+    const fecha = typeof body.fecha === 'string' ? body.fecha.trim() : '';
+    const payload = {
+      clienteUid: meUid,
+      trabajadorUid,
+      clienteNombre: nombreVisibleUsuario(yo),
+      trabajadorNombre: nombreVisibleUsuario(trabajador),
+      fecha: fecha || null,
+      direccion: body.direccion != null ? String(body.direccion).trim() : '',
+      referencias: body.referencias != null ? String(body.referencias).trim() : '',
+      telefono: body.telefono != null ? String(body.telefono).trim() : '',
+      detalle: body.detalle != null ? String(body.detalle).trim() : '',
+      urgencia: body.urgencia != null ? String(body.urgencia).trim() : 'Normal',
+      pago: body.pago != null ? String(body.pago).trim() : 'Efectivo',
+      estado: 'pendiente',
+      creado: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    const ref = await db.collection('reservaciones').add(payload);
+    res.status(201).json({ id: ref.id });
+  } catch (err) {
+    console.error('reservaciones POST', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Calificaciones de trabajadores ---
+
+function calificacionDocId(clienteUid, trabajadorUid) {
+  return `${clienteUid}_${trabajadorUid}`;
+}
+
+// Devuelve el valor saneado (multiplo de 0.5 entre 0.5 y 5) o null si es invalido.
+function normalizarEstrellas(valor) {
+  const n = Number(valor);
+  if (!Number.isFinite(n)) return null;
+  if (n < 0.5 || n > 5) return null;
+  if (Math.round(n * 2) !== n * 2) return null;
+  return Math.round(n * 2) / 2;
+}
+
+// Contexto para la UI del cliente: si puede calificar, su calificacion actual y el promedio del trabajador.
+app.get('/calificaciones/:trabajadorUid/contexto', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const trabajadorUid = String(req.params.trabajadorUid || '').trim();
+  if (!trabajadorUid) {
+    return res.status(400).json({ error: 'trabajadorUid es obligatorio' });
+  }
+
+  try {
+    const trabajador = await fetchUsuarioDoc(trabajadorUid);
+    if (!trabajador) return res.status(404).json({ error: 'Trabajador no encontrado' });
+
+    const [puedeCalificar, miDoc] = await Promise.all([
+      existeRelacionClienteTrabajador(meUid, trabajadorUid),
+      db.collection('calificaciones').doc(calificacionDocId(meUid, trabajadorUid)).get(),
+    ]);
+
+    const promedio = Number(trabajador.calificacion) || 0;
+    const total = Number(trabajador.numCalificaciones) || 0;
+    const miCalificacion = miDoc.exists ? (Number(miDoc.data().estrellas) || null) : null;
+
+    res.json({ puedeCalificar, miCalificacion, promedio, total });
+  } catch (err) {
+    console.error('calificaciones contexto GET', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// El cliente califica (o edita su calificacion) a un trabajador con el que tiene relacion.
+app.post('/calificaciones', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const body = req.body || {};
+  const trabajadorUid = typeof body.trabajadorUid === 'string' ? body.trabajadorUid.trim() : '';
+  const estrellas = normalizarEstrellas(body.estrellas);
+  if (!trabajadorUid) {
+    return res.status(400).json({ error: 'trabajadorUid es obligatorio' });
+  }
+  if (estrellas === null) {
+    return res.status(400).json({ error: 'estrellas debe ser multiplo de 0.5 entre 0.5 y 5' });
+  }
+  if (trabajadorUid === meUid) {
+    return res.status(400).json({ error: 'No puedes calificarte a ti mismo' });
+  }
+
+  try {
+    const [yo, trabajador] = await Promise.all([
+      fetchUsuarioDoc(meUid),
+      fetchUsuarioDoc(trabajadorUid),
+    ]);
+    if (!yo) return res.status(404).json({ error: 'Tu usuario no existe en usuarios' });
+    if (!trabajador) return res.status(404).json({ error: 'Trabajador no encontrado' });
+    if (normalizeRol(yo.rol) !== 'cliente') {
+      return res.status(403).json({ error: 'Solo un cliente puede calificar' });
+    }
+    if (normalizeRol(trabajador.rol) !== 'trabajador') {
+      return res.status(403).json({ error: 'El destino no es un trabajador' });
+    }
+
+    const tieneRelacion = await existeRelacionClienteTrabajador(meUid, trabajadorUid);
+    if (!tieneRelacion) {
+      return res.status(403).json({
+        error: 'Debes tener una reservacion con este trabajador para calificarlo',
+      });
+    }
+
+    const califRef = db.collection('calificaciones').doc(calificacionDocId(meUid, trabajadorUid));
+    const trabajadorRef = db.collection('usuarios').doc(trabajadorUid);
+
+    const resultado = await db.runTransaction(async (t) => {
+      const [califSnap, trabajadorSnap] = await Promise.all([t.get(califRef), t.get(trabajadorRef)]);
+      const tData = trabajadorSnap.exists ? trabajadorSnap.data() : {};
+
+      let suma = Number(tData.sumaCalificaciones);
+      let num = Number(tData.numCalificaciones);
+      if (!Number.isFinite(suma)) suma = 0;
+      if (!Number.isFinite(num)) num = 0;
+
+      const anterior = califSnap.exists ? Number(califSnap.data().estrellas) : null;
+      if (anterior != null && Number.isFinite(anterior)) {
+        suma = suma - anterior + estrellas;
+      } else {
+        suma = suma + estrellas;
+        num = num + 1;
+      }
+
+      const promedio = num > 0 ? Math.round((suma / num) * 10) / 10 : 0;
+
+      t.set(
+        califRef,
+        {
+          clienteUid: meUid,
+          trabajadorUid,
+          estrellas,
+          actualizado: admin.firestore.FieldValue.serverTimestamp(),
+          ...(califSnap.exists ? {} : { creado: admin.firestore.FieldValue.serverTimestamp() }),
+        },
+        { merge: true },
+      );
+
+      t.set(
+        trabajadorRef,
+        { sumaCalificaciones: suma, numCalificaciones: num, calificacion: promedio },
+        { merge: true },
+      );
+
+      return { promedio, total: num, miCalificacion: estrellas };
+    });
+
+    res.status(200).json(resultado);
+  } catch (err) {
+    console.error('calificaciones POST', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Registro de usuario por correo y password
 app.post('/auth/register', async (req, res) => {
   const { email, password, rol = 'cliente', categoria, subcategoria, nombre } = req.body;
