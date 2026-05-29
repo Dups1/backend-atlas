@@ -952,18 +952,62 @@ app.post('/mensajes/conversaciones/:conversationId', authenticateToken, async (r
 
 // --- Reservaciones y relacion cliente-trabajador ---
 
-// La relacion existe si hay al menos una reservacion entre el cliente y el trabajador.
-async function existeRelacionClienteTrabajador(clienteUid, trabajadorUid) {
+const ESTADO_TRABAJO = {
+  PENDIENTE: 'pendiente',
+  CONFIRMADO: 'confirmado',
+  EN_CURSO: 'en_curso',
+  COMPLETADO: 'completado',
+  CANCELADO: 'cancelado',
+};
+
+const ORDEN_ESTADOS_TRABAJO = [
+  ESTADO_TRABAJO.PENDIENTE,
+  ESTADO_TRABAJO.CONFIRMADO,
+  ESTADO_TRABAJO.EN_CURSO,
+  ESTADO_TRABAJO.COMPLETADO,
+];
+
+function normalizarEstadoTrabajo(valor) {
+  const v = String(valor ?? '').trim().toLowerCase();
+  return ORDEN_ESTADOS_TRABAJO.includes(v) || v === ESTADO_TRABAJO.CANCELADO ? v : null;
+}
+
+function parseMesQuery(valor) {
+  const raw = String(valor ?? '').trim();
+  if (!raw) return null;
+  const m = /^(\d{4})-(\d{2})$/.exec(raw);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+function serializarReservacion(doc) {
+  const data = doc.data() || {};
+  return {
+    id: doc.id,
+    ...data,
+    creado: tsToIso(data.creado),
+    actualizado: tsToIso(data.actualizado),
+    pagadoEn: tsToIso(data.pagadoEn),
+  };
+}
+
+// La relacion calificable existe solo si hay al menos una reservacion completada y pagada.
+async function existeRelacionCalificable(clienteUid, trabajadorUid) {
   const snap = await db
     .collection('reservaciones')
     .where('clienteUid', '==', clienteUid)
     .where('trabajadorUid', '==', trabajadorUid)
+    .where('estadoTrabajo', '==', ESTADO_TRABAJO.COMPLETADO)
+    .where('pagado', '==', true)
     .limit(1)
     .get();
   return !snap.empty;
 }
 
-// El cliente crea una reservacion hacia un trabajador. Con esto queda establecida la relacion.
+// El cliente crea una reservacion hacia un trabajador.
 app.post('/reservaciones', authenticateToken, async (req, res) => {
   const meUid = req.firebaseUid;
   const body = req.body || {};
@@ -990,6 +1034,7 @@ app.post('/reservaciones', authenticateToken, async (req, res) => {
     }
 
     const fecha = typeof body.fecha === 'string' ? body.fecha.trim() : '';
+    const metodoPago = body.pago != null ? String(body.pago).trim() : 'Efectivo';
     const payload = {
       clienteUid: meUid,
       trabajadorUid,
@@ -1001,14 +1046,157 @@ app.post('/reservaciones', authenticateToken, async (req, res) => {
       telefono: body.telefono != null ? String(body.telefono).trim() : '',
       detalle: body.detalle != null ? String(body.detalle).trim() : '',
       urgencia: body.urgencia != null ? String(body.urgencia).trim() : 'Normal',
-      pago: body.pago != null ? String(body.pago).trim() : 'Efectivo',
-      estado: 'pendiente',
+      metodoPago: metodoPago || 'Efectivo',
+      pago: metodoPago || 'Efectivo', // compatibilidad con clientes previos
+      estadoTrabajo: ESTADO_TRABAJO.PENDIENTE,
+      pagado: false,
+      pagadoEn: null,
       creado: admin.firestore.FieldValue.serverTimestamp(),
+      actualizado: admin.firestore.FieldValue.serverTimestamp(),
     };
     const ref = await db.collection('reservaciones').add(payload);
     res.status(201).json({ id: ref.id });
   } catch (err) {
     console.error('reservaciones POST', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Lista reservaciones del usuario autenticado para poblar calendario (cliente o trabajador).
+app.get('/reservaciones/mias', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const rolQuery = String(req.query.rol ?? '').trim().toLowerCase();
+  const mes = parseMesQuery(req.query.mes);
+  if (req.query.mes != null && !mes) {
+    return res.status(400).json({ error: 'mes invalido, usa formato YYYY-MM' });
+  }
+
+  try {
+    const meDoc = await fetchUsuarioDoc(meUid);
+    if (!meDoc) return res.status(404).json({ error: 'Usuario no encontrado' });
+    const rolUsuario = normalizeRol(meDoc.rol);
+    const rol = rolQuery || rolUsuario;
+    if (rol !== 'cliente' && rol !== 'trabajador') {
+      return res.status(400).json({ error: 'rol invalido, usa cliente o trabajador' });
+    }
+    if (rol !== rolUsuario) {
+      return res.status(403).json({ error: 'No puedes consultar reservaciones de otro rol' });
+    }
+
+    const campo = rol === 'cliente' ? 'clienteUid' : 'trabajadorUid';
+    const snap = await db
+      .collection('reservaciones')
+      .where(campo, '==', meUid)
+      .orderBy('creado', 'desc')
+      .limit(200)
+      .get();
+
+    const items = snap.docs
+      .map(serializarReservacion)
+      .filter((item) => {
+        if (!mes) return true;
+        const fecha = item.fecha && typeof item.fecha === 'string' ? new Date(item.fecha) : null;
+        if (!fecha || Number.isNaN(fecha.getTime())) return false;
+        return fecha.getFullYear() === mes.year && fecha.getMonth() + 1 === mes.month;
+      });
+
+    res.json(items);
+  } catch (err) {
+    console.error('reservaciones/mias GET', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// El trabajador dueño actualiza el estado del trabajo.
+app.patch('/reservaciones/:id/estado-trabajo', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const id = String(req.params.id || '').trim();
+  const estadoNuevo = normalizarEstadoTrabajo(req.body?.estadoTrabajo);
+  if (!id) return res.status(400).json({ error: 'id de reservacion obligatorio' });
+  if (!estadoNuevo) {
+    return res.status(400).json({ error: 'estadoTrabajo invalido' });
+  }
+
+  try {
+    const meDoc = await fetchUsuarioDoc(meUid);
+    if (!meDoc) return res.status(404).json({ error: 'Usuario no encontrado' });
+    if (normalizeRol(meDoc.rol) !== 'trabajador') {
+      return res.status(403).json({ error: 'Solo un trabajador puede actualizar estado de trabajo' });
+    }
+
+    const ref = db.collection('reservaciones').doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Reservacion no encontrada' });
+    const data = snap.data();
+    if (data.trabajadorUid !== meUid) {
+      return res.status(403).json({ error: 'Solo el trabajador dueño puede actualizar esta reservacion' });
+    }
+    const estadoActual = normalizarEstadoTrabajo(data.estadoTrabajo) || ESTADO_TRABAJO.PENDIENTE;
+    const idxActual = ORDEN_ESTADOS_TRABAJO.indexOf(estadoActual);
+    const idxNuevo = ORDEN_ESTADOS_TRABAJO.indexOf(estadoNuevo);
+    const transicionCancelada = estadoNuevo === ESTADO_TRABAJO.CANCELADO;
+
+    if (!transicionCancelada) {
+      if (idxNuevo < 0 || idxActual < 0) {
+        return res.status(409).json({ error: 'Transicion de estado invalida' });
+      }
+      if (idxNuevo < idxActual) {
+        return res.status(409).json({ error: 'No se permite retroceder estado de trabajo' });
+      }
+      if (idxNuevo - idxActual > 1) {
+        return res.status(409).json({ error: 'Debes avanzar estado de trabajo paso a paso' });
+      }
+    }
+
+    await ref.update({
+      estadoTrabajo: estadoNuevo,
+      actualizado: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    const actualizado = await ref.get();
+    res.json(serializarReservacion(actualizado));
+  } catch (err) {
+    console.error('reservaciones estado-trabajo PATCH', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// El cliente dueño confirma pago una vez completado el trabajo.
+app.patch('/reservaciones/:id/confirmar-pago', authenticateToken, async (req, res) => {
+  const meUid = req.firebaseUid;
+  const id = String(req.params.id || '').trim();
+  if (!id) return res.status(400).json({ error: 'id de reservacion obligatorio' });
+
+  try {
+    const meDoc = await fetchUsuarioDoc(meUid);
+    if (!meDoc) return res.status(404).json({ error: 'Usuario no encontrado' });
+    if (normalizeRol(meDoc.rol) !== 'cliente') {
+      return res.status(403).json({ error: 'Solo un cliente puede confirmar pago' });
+    }
+
+    const ref = db.collection('reservaciones').doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Reservacion no encontrada' });
+    const data = snap.data();
+    if (data.clienteUid !== meUid) {
+      return res.status(403).json({ error: 'Solo el cliente dueño puede confirmar pago' });
+    }
+    if (normalizarEstadoTrabajo(data.estadoTrabajo) !== ESTADO_TRABAJO.COMPLETADO) {
+      return res.status(409).json({ error: 'Solo puedes confirmar pago cuando el trabajo este completado' });
+    }
+    if (data.pagado === true) {
+      const ya = serializarReservacion(snap);
+      return res.json({ ...ya, pagoYaConfirmado: true });
+    }
+
+    await ref.update({
+      pagado: true,
+      pagadoEn: admin.firestore.FieldValue.serverTimestamp(),
+      actualizado: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    const actualizado = await ref.get();
+    res.json(serializarReservacion(actualizado));
+  } catch (err) {
+    console.error('reservaciones confirmar-pago PATCH', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1037,11 +1225,13 @@ app.get('/calificaciones/:trabajadorUid/contexto', authenticateToken, async (req
   }
 
   try {
-    const trabajador = await fetchUsuarioDoc(trabajadorUid);
+    const [meDoc, trabajador] = await Promise.all([fetchUsuarioDoc(meUid), fetchUsuarioDoc(trabajadorUid)]);
+    if (!meDoc) return res.status(404).json({ error: 'Usuario no encontrado' });
     if (!trabajador) return res.status(404).json({ error: 'Trabajador no encontrado' });
 
+    const esCliente = normalizeRol(meDoc.rol) === 'cliente';
     const [puedeCalificar, miDoc] = await Promise.all([
-      existeRelacionClienteTrabajador(meUid, trabajadorUid),
+      esCliente ? existeRelacionCalificable(meUid, trabajadorUid) : Promise.resolve(false),
       db.collection('calificaciones').doc(calificacionDocId(meUid, trabajadorUid)).get(),
     ]);
 
@@ -1049,14 +1239,22 @@ app.get('/calificaciones/:trabajadorUid/contexto', authenticateToken, async (req
     const total = Number(trabajador.numCalificaciones) || 0;
     const miCalificacion = miDoc.exists ? (Number(miDoc.data().estrellas) || null) : null;
 
-    res.json({ puedeCalificar, miCalificacion, promedio, total });
+    res.json({
+      puedeCalificar,
+      miCalificacion,
+      promedio,
+      total,
+      mensajeBloqueo: puedeCalificar
+        ? null
+        : 'Debes tener una reservacion completada y pagada con este trabajador',
+    });
   } catch (err) {
     console.error('calificaciones contexto GET', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// El cliente califica (o edita su calificacion) a un trabajador con el que tiene relacion.
+// El cliente califica (o edita su calificacion) a un trabajador con el que tiene reservacion completada y pagada.
 app.post('/calificaciones', authenticateToken, async (req, res) => {
   const meUid = req.firebaseUid;
   const body = req.body || {};
@@ -1086,10 +1284,10 @@ app.post('/calificaciones', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'El destino no es un trabajador' });
     }
 
-    const tieneRelacion = await existeRelacionClienteTrabajador(meUid, trabajadorUid);
+    const tieneRelacion = await existeRelacionCalificable(meUid, trabajadorUid);
     if (!tieneRelacion) {
       return res.status(403).json({
-        error: 'Debes tener una reservacion con este trabajador para calificarlo',
+        error: 'Debes tener una reservacion completada y pagada con este trabajador para calificarlo',
       });
     }
 
