@@ -49,9 +49,11 @@ const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.replace(/\/$/, '') : '';
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
+const FACTURAPI_API_KEY = process.env.FACTURAPI_API_KEY || process.env.FACTURAPI_SECRET_KEY || '';
+const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.facturapi.io/v2').replace(/\/$/, '');
 const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
 const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
-const VERTEX_MODEL = process.env.VERTEX_MODEL || 'gemini-2.5-flash';
+const VERTEX_MODEL = process.env.VERTEX_MODEL || '';
 
 function validarConfigGroq() {
   const errores = [];
@@ -71,6 +73,20 @@ function validarConfigGroq() {
 
 validarConfigGroq();
 
+function validarConfigVertex() {
+  const errores = [];
+
+  if (!VERTEX_MODEL) {
+    errores.push('VERTEX_MODEL');
+  }
+
+  if (errores.length > 0) {
+    throw new Error(`Faltan variables obligatorias de Vertex: ${errores.join(', ')}`);
+  }
+}
+
+validarConfigVertex();
+
 const firebaseAuthUrl = (path) => {
   if (!FIREBASE_API_KEY) return '';
   return `https://identitytoolkit.googleapis.com/v1/${path}?key=${FIREBASE_API_KEY}`;
@@ -81,6 +97,50 @@ function ensureApiKey(req, res, next) {
     return res.status(500).json({ error: 'Falta FIREBASE_API_KEY' });
   }
   next();
+}
+
+function ensureFacturapiConfig(req, res, next) {
+  if (!FACTURAPI_API_KEY) {
+    return res.status(500).json({ error: 'Falta FACTURAPI_API_KEY o FACTURAPI_SECRET_KEY' });
+  }
+  if (!FACTURAPI_BASE_URL) {
+    return res.status(500).json({ error: 'Falta FACTURAPI_BASE_URL' });
+  }
+  next();
+}
+
+async function facturapiRequest(path, options = {}) {
+  if (!globalThis.fetch) {
+    throw new Error('Este entorno de Node no soporta fetch global');
+  }
+
+  const url = `${FACTURAPI_BASE_URL}${path}`;
+  const headers = {
+    Authorization: `Bearer ${FACTURAPI_API_KEY}`,
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+
+  const response = await globalThis.fetch(url, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const contentType = response.headers.get('content-type') || '';
+  let payload = null;
+  if (contentType.includes('application/json')) {
+    payload = await response.json();
+  } else {
+    const text = await response.text();
+    try {
+      payload = JSON.parse(text);
+    } catch (_) {
+      payload = { raw: text };
+    }
+  }
+
+  return { ok: response.ok, status: response.status, payload };
 }
 
 async function authenticateToken(req, res, next) {
@@ -1033,6 +1093,55 @@ app.post('/firebase/:coleccion/batch', async (req, res) => {
 // Estado del backend
 app.get('/status', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Facturapi: facturacion segura desde el backend
+app.get('/facturacion/facturapi/estado', authenticateToken, ensureFacturapiConfig, (req, res) => {
+  res.json({
+    configurada: true,
+    baseUrl: FACTURAPI_BASE_URL,
+    tieneClave: Boolean(FACTURAPI_API_KEY),
+  });
+});
+
+app.post('/facturacion/facturapi/facturas', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const payload = req.body && typeof req.body === 'object' ? req.body : {};
+    const respuesta = await facturapiRequest('/invoices', {
+      method: 'POST',
+      body: payload,
+    });
+
+    return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/facturacion/facturapi/facturas', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const query = new URLSearchParams();
+    Object.entries(req.query || {}).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && String(value).trim()) {
+        query.set(key, String(value));
+      }
+    });
+
+    const sufijo = query.toString() ? `?${query.toString()}` : '';
+    const respuesta = await facturapiRequest(`/invoices${sufijo}`);
+    return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/facturacion/facturapi/facturas/:id', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const respuesta = await facturapiRequest(`/invoices/${encodeURIComponent(req.params.id)}`);
+    return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
 });
 
 // --- Laboratorio (transcripcion por backend + Groq) ---
