@@ -1104,6 +1104,29 @@ app.get('/facturacion/facturapi/estado', authenticateToken, ensureFacturapiConfi
   });
 });
 
+app.post('/facturacion/facturapi/productos', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const payload = req.body && typeof req.body === 'object' ? req.body : {};
+    const respuesta = await facturapiRequest('/products', {
+      method: 'POST',
+      body: payload,
+    });
+
+    return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/facturacion/facturapi/productos/:id', authenticateToken, ensureFacturapiConfig, async (req, res) => {
+  try {
+    const respuesta = await facturapiRequest(`/products/${encodeURIComponent(req.params.id)}`);
+    return res.status(respuesta.status).json(respuesta.payload);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 app.post('/facturacion/facturapi/facturas', authenticateToken, ensureFacturapiConfig, async (req, res) => {
   try {
     const payload = req.body && typeof req.body === 'object' ? req.body : {};
