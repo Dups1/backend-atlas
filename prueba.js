@@ -4,10 +4,8 @@ const express = require('express');
 const admin = require('firebase-admin');
 const cors = require('cors');
 const multer = require('multer');
-const { GoogleAuth } = require('google-auth-library');
 const { S3Client, PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
-const { RtcTokenBuilder, RtcRole } = require('agora-access-token');
 
 const app = express();
 app.use(cors());
@@ -51,10 +49,6 @@ const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.repl
 const GROQ_MODEL = process.env.GROQ_MODEL || '';
 const FACTURAPI_API_KEY = process.env.FACTURAPI_API_KEY || process.env.FACTURAPI_SECRET_KEY || '';
 const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.facturapi.io/v2').replace(/\/$/, '');
-const VERTEX_PROJECT_ID = process.env.VERTEX_PROJECT_ID || serviceAccount.project_id || '';
-const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-central1';
-const VERTEX_MODEL = process.env.VERTEX_MODEL || '';
-
 function validarConfigGroq() {
   const errores = [];
 
@@ -72,20 +66,6 @@ function validarConfigGroq() {
 }
 
 validarConfigGroq();
-
-function validarConfigVertex() {
-  const errores = [];
-
-  if (!VERTEX_MODEL) {
-    errores.push('VERTEX_MODEL');
-  }
-
-  if (errores.length > 0) {
-    throw new Error(`Faltan variables obligatorias de Vertex: ${errores.join(', ')}`);
-  }
-}
-
-validarConfigVertex();
 
 const firebaseAuthUrl = (path) => {
   if (!FIREBASE_API_KEY) return '';
@@ -240,13 +220,9 @@ function extraerMensajeErrorGroq(body, statusCode) {
 }
 
 // =============================================================================
-// LLAMADAS DE VOZ (Agora token + Firestore + FCM): toda la logica de negocio aqui.
-// El cliente Flutter solo: motor RTC, permisos, UI y lectura Firestore.
+// LLAMADAS (Firestore + FCM): senalizacion y estado.
 // =============================================================================
 const { FieldValue } = require('firebase-admin/firestore');
-
-const AGORA_APP_ID = process.env.AGORA_APP_ID || '';
-const AGORA_APP_CERTIFICATE = process.env.AGORA_APP_CERTIFICATE || '';
 
 const EST_LLAMADA = {
   RINGING: 'ringing',
@@ -257,12 +233,6 @@ const EST_LLAMADA = {
   BUSY: 'busy',
 };
 
-function uidAgoraDesdeFirebaseUid(firebaseUid) {
-  const buf = crypto.createHash('sha256').update(String(firebaseUid), 'utf8').digest();
-  const u = buf.readUInt32BE(0);
-  return u === 0 ? 1 : u;
-}
-
 function validarNombreCanal(canal) {
   const c = String(canal ?? '').trim();
   if (!c || c.length > 63) {
@@ -271,101 +241,6 @@ function validarNombreCanal(canal) {
     throw err;
   }
   return c;
-}
-
-function normalizarExpiraSegundos(val) {
-  if (val === undefined || val === null) return 3600;
-  const n = Number(val);
-  if (!Number.isFinite(n)) {
-    const err = new Error('expiraEnSegundos debe ser un numero finito');
-    err.code = 'BAD_EXP';
-    throw err;
-  }
-  if (n <= 0) {
-    const err = new Error('expiraEnSegundos debe ser > 0 (minimo aplicado en token: 60 s)');
-    err.code = 'BAD_EXP';
-    throw err;
-  }
-  return Math.min(Math.max(Math.floor(n), 60), 86400);
-}
-
-function construirTokenRtc(canal, firebaseUid, expiraEnSegundos) {
-  if (!AGORA_APP_ID || !AGORA_APP_CERTIFICATE) {
-    const err = new Error('Faltan AGORA_APP_ID o AGORA_APP_CERTIFICATE en el servidor');
-    err.code = 'AGORA_ENV';
-    throw err;
-  }
-  const c = validarNombreCanal(canal);
-  const uidAgora = uidAgoraDesdeFirebaseUid(firebaseUid);
-  const expSeg =
-    expiraEnSegundos === undefined || expiraEnSegundos === null
-      ? 3600
-      : normalizarExpiraSegundos(expiraEnSegundos);
-  const privilegeExpiredTs = Math.floor(Date.now() / 1000) + expSeg;
-  const token = RtcTokenBuilder.buildTokenWithUid(
-    AGORA_APP_ID,
-    AGORA_APP_CERTIFICATE,
-    c,
-    uidAgora,
-    RtcRole.PUBLISHER,
-    privilegeExpiredTs,
-  );
-  return { token, uidAgora, privilegeExpiredTs, canal: c };
-}
-
-function extraerTextoVertex(payload) {
-  if (!payload || typeof payload !== 'object') return '';
-
-  const textoDirecto = payload.text != null ? String(payload.text).trim() : '';
-  if (textoDirecto) return textoDirecto;
-
-  const respuesta = payload.answer != null ? String(payload.answer).trim() : '';
-  if (respuesta) return respuesta;
-
-  const candidates = payload.candidates;
-  if (!Array.isArray(candidates)) return '';
-
-  const buffer = [];
-  candidates.forEach((candidate) => {
-    if (!candidate || typeof candidate !== 'object') return;
-    const content = candidate.content;
-    if (!content || typeof content !== 'object') return;
-    const parts = content.parts;
-    if (!Array.isArray(parts)) return;
-
-    parts.forEach((part) => {
-      if (!part || typeof part !== 'object') return;
-      const texto = part.text != null ? String(part.text).trim() : '';
-      if (texto) buffer.push(texto);
-    });
-  });
-
-  return buffer.join(' ').trim();
-}
-
-function extraerMensajeErrorVertex(body, statusCode) {
-  try {
-    const decoded = JSON.parse(body);
-    if (decoded && typeof decoded === 'object') {
-      if (typeof decoded.error === 'string' && decoded.error.trim()) {
-        return `Vertex ${statusCode}: ${decoded.error.trim()}`;
-      }
-
-      const error = decoded.error;
-      if (error && typeof error === 'object') {
-        const mensaje = error.message ?? error.detail ?? error.code;
-        if (mensaje != null && String(mensaje).trim()) {
-          return `Vertex ${statusCode}: ${String(mensaje).trim()}`;
-        }
-      }
-
-      if (typeof decoded.message === 'string' && decoded.message.trim()) {
-        return `Vertex ${statusCode}: ${decoded.message.trim()}`;
-      }
-    }
-  } catch (_) {}
-
-  return `Vertex ${statusCode}: ${body.trim()}`;
 }
 
 /** Quita idLlamadaActiva en presencia de ambos participantes (Admin SDK). */
@@ -402,24 +277,7 @@ async function enviarFcmLlamadaEntrante(idReceptor, { idLlamada, canal, idEmisor
   return { enviado: true };
 }
 
-/** Token RTC (renovacion desde el cliente). */
-app.post('/llamadas/agora-token', authenticateToken, (req, res) => {
-  try {
-    const canal = req.body?.canal != null ? String(req.body.canal).trim() : '';
-    validarNombreCanal(canal);
-    const expRaw = req.body?.expiraEnSegundos;
-    const exp = expRaw === undefined || expRaw === null ? 3600 : normalizarExpiraSegundos(expRaw);
-    const out = construirTokenRtc(canal, req.firebaseUid, exp);
-    res.json({ ...out, agoraAppId: AGORA_APP_ID });
-  } catch (err) {
-    console.error('agora-token', err);
-    if (err.code === 'BAD_EXP' || err.code === 'BAD_CANAL') {
-      return res.status(400).json({ error: err.message });
-    }
-    const code = err.code === 'AGORA_ENV' ? 503 : 500;
-    res.status(code).json({ error: err.message });
-  }
-});
+
 
 /** Crea la llamada en Firestore con transaccion (presencia + anti carrera), FCM y token emisor. */
 app.post('/llamadas/iniciar', authenticateToken, async (req, res) => {
@@ -498,8 +356,6 @@ app.post('/llamadas/iniciar', authenticateToken, async (req, res) => {
       throw e;
     }
 
-    const cred = construirTokenRtc(canal, idEmisor, undefined);
-
     let fcmRes = { enviado: false, motivo: 'no_intentado' };
     try {
       fcmRes = await enviarFcmLlamadaEntrante(idReceptor, { idLlamada, canal, idEmisor });
@@ -511,16 +367,11 @@ app.post('/llamadas/iniciar', authenticateToken, async (req, res) => {
     res.status(201).json({
       idLlamada,
       canal,
-      agoraAppId: AGORA_APP_ID,
-      token: cred.token,
-      uidAgora: cred.uidAgora,
-      privilegeExpiredTs: cred.privilegeExpiredTs,
       fcm: fcmRes,
     });
   } catch (err) {
     console.error('llamadas/iniciar', err);
-    const code = err.code === 'AGORA_ENV' ? 503 : 500;
-    res.status(code).json({ error: err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -545,30 +396,17 @@ app.post('/llamadas/aceptar', authenticateToken, async (req, res) => {
       return res.status(409).json({ error: 'estado_invalido', estado: data.estado });
     }
 
-    let cred;
-    try {
-      const canalOk = validarNombreCanal(data.canal);
-      cred = construirTokenRtc(canalOk, uid, undefined);
-    } catch (e) {
-      return res.status(500).json({ error: 'llamada_sin_canal_valido', detalle: e.message });
-    }
-
     await ref.update({
       estado: EST_LLAMADA.ACCEPTED,
     });
 
     res.json({
       idLlamada,
-      canal: cred.canal,
-      agoraAppId: AGORA_APP_ID,
-      token: cred.token,
-      uidAgora: cred.uidAgora,
-      privilegeExpiredTs: cred.privilegeExpiredTs,
+      canal: data.canal,
     });
   } catch (err) {
     console.error('llamadas/aceptar', err);
-    const code = err.code === 'AGORA_ENV' ? 503 : 500;
-    res.status(code).json({ error: err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -994,6 +832,27 @@ function serializarReservacion(doc) {
   };
 }
 
+function esErrorIndiceFirestore(err) {
+  const code = Number(err?.code);
+  const message = String(err?.message || '');
+  const lower = message.toLowerCase();
+  return (
+    code === 9 ||
+    message.includes('FAILED_PRECONDITION') ||
+    lower.includes('requires an index')
+  );
+}
+
+function ordenarReservacionesPorCreadoDesc(items) {
+  return [...items].sort((a, b) => {
+    const tA = a?.creado ? Date.parse(a.creado) : NaN;
+    const tB = b?.creado ? Date.parse(b.creado) : NaN;
+    const nA = Number.isFinite(tA) ? tA : 0;
+    const nB = Number.isFinite(tB) ? tB : 0;
+    return nB - nA;
+  });
+}
+
 // La relacion calificable existe solo si hay al menos una reservacion completada y pagada.
 async function existeRelacionCalificable(clienteUid, trabajadorUid) {
   const snap = await db
@@ -1084,21 +943,37 @@ app.get('/reservaciones/mias', authenticateToken, async (req, res) => {
     }
 
     const campo = rol === 'cliente' ? 'clienteUid' : 'trabajadorUid';
-    const snap = await db
-      .collection('reservaciones')
-      .where(campo, '==', meUid)
-      .orderBy('creado', 'desc')
-      .limit(200)
-      .get();
+    let docs = [];
+    try {
+      const snap = await db
+        .collection('reservaciones')
+        .where(campo, '==', meUid)
+        .orderBy('creado', 'desc')
+        .limit(200)
+        .get();
+      docs = snap.docs;
+    } catch (queryErr) {
+      if (!esErrorIndiceFirestore(queryErr)) throw queryErr;
+      console.warn(
+        '[reservaciones/mias] Fallback sin indice compuesto:',
+        queryErr.message || queryErr
+      );
+      const snap = await db
+        .collection('reservaciones')
+        .where(campo, '==', meUid)
+        .limit(200)
+        .get();
+      docs = snap.docs;
+    }
 
-    const items = snap.docs
-      .map(serializarReservacion)
-      .filter((item) => {
-        if (!mes) return true;
-        const fecha = item.fecha && typeof item.fecha === 'string' ? new Date(item.fecha) : null;
-        if (!fecha || Number.isNaN(fecha.getTime())) return false;
-        return fecha.getFullYear() === mes.year && fecha.getMonth() + 1 === mes.month;
-      });
+    let items = docs.map(serializarReservacion);
+    items = ordenarReservacionesPorCreadoDesc(items);
+    items = items.filter((item) => {
+      if (!mes) return true;
+      const fecha = item.fecha && typeof item.fecha === 'string' ? new Date(item.fecha) : null;
+      if (!fecha || Number.isNaN(fecha.getTime())) return false;
+      return fecha.getFullYear() === mes.year && fecha.getMonth() + 1 === mes.month;
+    });
 
     res.json(items);
   } catch (err) {
@@ -1622,172 +1497,6 @@ app.get('/facturacion/facturapi/facturas/:id/xml', authenticateToken, ensureFact
 });
 
 // --- Laboratorio (transcripcion por backend + Groq) ---
-
-function generarRespuestaLocal(prompt, systemInstruction) {
-  // Fallback local: respuestas de demostración para desarrollo
-  const respuestasDemo = {
-    'enigma': 'En el modo enigma, los desafíos se revelan gradualmente. Tu objetivo es descubrir la verdad oculta detrás de cada pista.',
-    'default': `Recibí tu pregunta: "${prompt}". En desarrollo local, esta es una respuesta de demostración. Conecta Vertex AI con los permisos adecuados para respuestas en tiempo real.`,
-  };
-  
-  const esEnigma = prompt.toLowerCase().includes('enigma');
-  return esEnigma ? respuestasDemo.enigma : respuestasDemo.default;
-}
-
-app.post('/laboratorio/vertex', authenticateToken, async (req, res) => {
-  try {
-    console.log('\n========== [VERTEX] NUEVA SOLICITUD ==========');
-    console.log('[VERTEX] UID:', req.firebaseUid);
-    console.log('[VERTEX] Body recibido:', JSON.stringify(req.body));
-    
-    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-    if (!prompt) {
-      console.log('[VERTEX] ❌ Prompt vacío');
-      return res.status(400).json({ error: 'Se requiere prompt' });
-    }
-    console.log('[VERTEX] ✓ Prompt:', prompt.substring(0, 50) + (prompt.length > 50 ? '...' : ''));
-
-    if (!VERTEX_PROJECT_ID) {
-      console.log('[VERTEX] ❌ Falta VERTEX_PROJECT_ID');
-      return res.status(500).json({ error: 'Falta VERTEX_PROJECT_ID o project_id en FIREBASE_SERVICE_ACCOUNT' });
-    }
-
-    const systemInstruction = typeof req.body?.systemInstruction === 'string' && req.body.systemInstruction.trim()
-      ? req.body.systemInstruction.trim()
-      : 'Eres el agente de modo enigma de Atlas. Responde en espanol, breve, claro y accionable.';
-
-    const temperature = typeof req.body?.temperature === 'number' ? req.body.temperature : 0.2;
-    const maxOutputTokens = typeof req.body?.maxOutputTokens === 'number' ? req.body.maxOutputTokens : 512;
-
-    console.log('[VERTEX] ✓ System Instruction cargada');
-    console.log('[VERTEX] ✓ Temperature:', temperature);
-    console.log('[VERTEX] ✓ MaxOutputTokens:', maxOutputTokens);
-
-    const auth = new GoogleAuth({
-      credentials: serviceAccount,
-      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-    });
-    console.log('[VERTEX] ✓ GoogleAuth inicializado');
-    
-    const client = await auth.getClient();
-    console.log('[VERTEX] ✓ Client obtenido');
-    
-    const accessToken = await client.getAccessToken();
-    console.log('[VERTEX] ✓ Access token generado');
-    
-    const token = typeof accessToken === 'string' ? accessToken : accessToken?.token;
-
-    if (!token) {
-      console.log('[VERTEX] ❌ Token vacío');
-      return res.status(500).json({ error: 'No se pudo obtener un token de Vertex' });
-    }
-    console.log('[VERTEX] ✓ Token válido (length:', token.length, ')');
-
-    // Log de diagnóstico detallado
-    console.log('[VERTEX] ✓ Configuración:', {
-      project: VERTEX_PROJECT_ID,
-      location: VERTEX_LOCATION,
-      model: VERTEX_MODEL,
-      tokenLength: token?.length || 0,
-      serviceAccountEmail: serviceAccount?.client_email || 'unknown',
-    });
-
-    const endpoint = `https://${VERTEX_LOCATION}-aiplatform.googleapis.com/v1/projects/${VERTEX_PROJECT_ID}/locations/${VERTEX_LOCATION}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
-    
-    console.log('[VERTEX] ✓ Endpoint:', endpoint);
-    console.log('[VERTEX] 🔄 Enviando solicitud a Vertex...');
-
-    const vertexResponse = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: prompt }],
-          },
-        ],
-        systemInstruction: {
-          parts: [{ text: systemInstruction }],
-        },
-        generationConfig: {
-          temperature,
-          maxOutputTokens,
-        },
-      }),
-    });
-
-    const responseText = await vertexResponse.text();
-    
-    console.log('[VERTEX] ✓ Respuesta recibida');
-    console.log('[VERTEX] ✓ Status:', vertexResponse.status);
-    console.log('[VERTEX] ✓ Headers:', Object.fromEntries(vertexResponse.headers));
-    
-    if (!vertexResponse.ok) {
-      console.log('[VERTEX] ⚠️  Respuesta no OK');
-      console.log('[VERTEX] ⚠️  Primer 1000 chars:', responseText.substring(0, 1000));
-    }
-
-    // 403: Permisos insuficientes
-    if (vertexResponse.status === 403) {
-      console.error('🚨 [VERTEX] 403: Permiso denegado', {
-        endpoint,
-        serviceAccount: serviceAccount?.client_email,
-        mensaje: responseText.substring(0, 500),
-      });
-      console.log('[VERTEX] ❌ Retornando 403');
-      return res.status(403).json({
-        error: 'Permiso denegado (403)',
-        details: JSON.parse(responseText),
-      });
-    }
-
-    // Otros errores
-    if (!vertexResponse.ok) {
-      const errorObj = (() => {
-        try { return JSON.parse(responseText); } catch (_) { return { message: responseText }; }
-      })();
-      
-      console.error(`[VERTEX] ❌ Error ${vertexResponse.status}:`, errorObj);
-      console.log('[VERTEX] Retornando error:', vertexResponse.status);
-      
-      return res.status(vertexResponse.status).json({
-        error: extraerMensajeErrorVertex(responseText, vertexResponse.status),
-        details: errorObj,
-      });
-    }
-
-    let decoded;
-    try {
-      decoded = JSON.parse(responseText);
-      console.log('[VERTEX] ✓ Respuesta parseada');
-    } catch (err) {
-      console.error('[VERTEX] ❌ Error al parsear JSON:', err);
-      console.log('[VERTEX] Primer 500 chars del response:', responseText.substring(0, 500));
-      return res.status(502).json({ error: 'Respuesta invalida de Vertex' });
-    }
-
-    const textoExtraido = extraerTextoVertex(decoded);
-    console.log('[VERTEX] ✓ Texto extraído (length:', textoExtraido.length, ')');
-    console.log('[VERTEX] 🎉 Éxito - Retornando respuesta');
-    
-    res.json({
-      text: textoExtraido,
-      model: VERTEX_MODEL,
-      location: VERTEX_LOCATION,
-      projectId: VERTEX_PROJECT_ID,
-      fallback: false,
-    });
-    console.log('[VERTEX] ========== FIN SOLICITUD ==========\n');
-  } catch (err) {
-    console.error('❌ [VERTEX] Excepción:', err.message);
-    console.error('[VERTEX] Stack:', err.stack);
-    return res.status(500).json({ error: err.message });
-  }
-});
 
 app.post('/laboratorio/transcribir', authenticateToken, upload.single('file'), async (req, res) => {
   try {
