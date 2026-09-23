@@ -219,347 +219,6 @@ function extraerMensajeErrorGroq(body, statusCode) {
   return texto ? `Groq ${statusCode}: ${texto}` : `Groq ${statusCode}`;
 }
 
-// =============================================================================
-// LLAMADAS (Firestore + FCM): senalizacion y estado.
-// =============================================================================
-const { FieldValue } = require('firebase-admin/firestore');
-
-const EST_LLAMADA = {
-  RINGING: 'ringing',
-  ACCEPTED: 'accepted',
-  REJECTED: 'rejected',
-  ENDED: 'ended',
-  MISSED: 'missed',
-  BUSY: 'busy',
-};
-
-function validarNombreCanal(canal) {
-  const c = String(canal ?? '').trim();
-  if (!c || c.length > 63) {
-    const err = new Error('canal invalido o vacio (max 63 caracteres)');
-    err.code = 'BAD_CANAL';
-    throw err;
-  }
-  return c;
-}
-
-/** Quita idLlamadaActiva en presencia de ambos participantes (Admin SDK). */
-async function limpiarPresenciaParticipantes(idLlamada) {
-  const ref = db.collection('llamadas').doc(idLlamada);
-  const snap = await ref.get();
-  if (!snap.exists) return;
-  const { idEmisor, idReceptor } = snap.data();
-  const batch = db.batch();
-  const del = { idLlamadaActiva: FieldValue.delete() };
-  if (idEmisor) batch.set(db.collection('llamadas_presencia').doc(idEmisor), del, { merge: true });
-  if (idReceptor) batch.set(db.collection('llamadas_presencia').doc(idReceptor), del, { merge: true });
-  await batch.commit();
-}
-
-async function enviarFcmLlamadaEntrante(idReceptor, { idLlamada, canal, idEmisor }) {
-  const snap = await db.collection('tokens_llamadas').doc(idReceptor).get();
-  const dataTok = snap.exists ? snap.data() : null;
-  const fcmToken = dataTok && dataTok.token ? String(dataTok.token) : null;
-  if (!fcmToken) {
-    return { enviado: false, motivo: 'sin_token_fcm' };
-  }
-  await admin.messaging().send({
-    token: fcmToken,
-    data: {
-      tipo: 'llamada_entrante',
-      idLlamada,
-      canal,
-      idEmisor,
-    },
-    android: { priority: 'high' },
-    apns: { headers: { 'apns-priority': '10' } },
-  });
-  return { enviado: true };
-}
-
-
-
-/** Crea la llamada en Firestore con transaccion (presencia + anti carrera), FCM y token emisor. */
-app.post('/llamadas/iniciar', authenticateToken, async (req, res) => {
-  try {
-    const idEmisor = req.firebaseUid;
-    const idReceptor = req.body?.idReceptor != null ? String(req.body.idReceptor).trim() : '';
-    if (!idReceptor) {
-      return res.status(400).json({ error: 'idReceptor obligatorio' });
-    }
-    if (idEmisor === idReceptor) {
-      return res.status(400).json({ error: 'No puedes llamarte a ti mismo' });
-    }
-
-    const nombreEmisor = req.body?.nombreEmisor != null ? String(req.body.nombreEmisor).trim() : '';
-    const nombreReceptor = req.body?.nombreReceptor != null ? String(req.body.nombreReceptor).trim() : '';
-
-    let idLlamada;
-    let canal;
-    try {
-      const txResult = await db.runTransaction(async (t) => {
-        const refE = db.collection('llamadas_presencia').doc(idEmisor);
-        const refR = db.collection('llamadas_presencia').doc(idReceptor);
-        const [snapE, snapR] = await Promise.all([t.get(refE), t.get(refR)]);
-
-        const asegurarLibre = async (snap, rol) => {
-          if (!snap.exists) return;
-          const activaId = snap.data()?.idLlamadaActiva;
-          if (!activaId) return;
-          const cSnap = await t.get(db.collection('llamadas').doc(String(activaId)));
-          if (!cSnap.exists) {
-            t.set(snap.ref, { idLlamadaActiva: FieldValue.delete() }, { merge: true });
-            return;
-          }
-          const cd = cSnap.data();
-          if (cd.activa === true && (cd.estado === EST_LLAMADA.RINGING || cd.estado === EST_LLAMADA.ACCEPTED)) {
-            const err = new Error(rol === 'emisor' ? 'emisor_ocupado' : 'receptor_ocupado');
-            err.statusCode = 409;
-            if (rol === 'receptor') err.codigo = EST_LLAMADA.BUSY;
-            if (rol === 'emisor') err.idLlamadaActiva = String(activaId);
-            throw err;
-          }
-          t.set(snap.ref, { idLlamadaActiva: FieldValue.delete() }, { merge: true });
-        };
-
-        await asegurarLibre(snapE, 'emisor');
-        await asegurarLibre(snapR, 'receptor');
-
-        const refCall = db.collection('llamadas').doc();
-        const newId = refCall.id;
-        const newCanal = `voz_${newId}`;
-        t.set(refCall, {
-          idLlamada: newId,
-          idEmisor,
-          idReceptor,
-          canal: newCanal,
-          estado: EST_LLAMADA.RINGING,
-          fecha: FieldValue.serverTimestamp(),
-          activa: true,
-          ...(nombreEmisor ? { nombreEmisor } : {}),
-          ...(nombreReceptor ? { nombreReceptor } : {}),
-        });
-        t.set(refE, { idLlamadaActiva: newId }, { merge: true });
-        t.set(refR, { idLlamadaActiva: newId }, { merge: true });
-        return { idLlamada: newId, canal: newCanal };
-      });
-      idLlamada = txResult.idLlamada;
-      canal = txResult.canal;
-    } catch (e) {
-      if (e.statusCode === 409) {
-        return res.status(409).json({
-          error: e.message,
-          ...(e.codigo ? { codigo: e.codigo } : {}),
-          ...(e.idLlamadaActiva ? { idLlamadaActiva: e.idLlamadaActiva } : {}),
-        });
-      }
-      throw e;
-    }
-
-    let fcmRes = { enviado: false, motivo: 'no_intentado' };
-    try {
-      fcmRes = await enviarFcmLlamadaEntrante(idReceptor, { idLlamada, canal, idEmisor });
-    } catch (e) {
-      console.error('FCM iniciar', e);
-      fcmRes = { enviado: false, motivo: String(e.message || e) };
-    }
-
-    res.status(201).json({
-      idLlamada,
-      canal,
-      fcm: fcmRes,
-    });
-  } catch (err) {
-    console.error('llamadas/iniciar', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Receptor acepta: valida estado, actualiza Firestore y devuelve token RTC. */
-app.post('/llamadas/aceptar', authenticateToken, async (req, res) => {
-  try {
-    const uid = req.firebaseUid;
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    if (!idLlamada) {
-      return res.status(400).json({ error: 'idLlamada obligatorio' });
-    }
-    const ref = db.collection('llamadas').doc(idLlamada);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'llamada_no_encontrada' });
-    }
-    const data = snap.data();
-    if (data.idReceptor !== uid) {
-      return res.status(403).json({ error: 'solo_el_receptor_puede_aceptar' });
-    }
-    if (data.estado !== EST_LLAMADA.RINGING) {
-      return res.status(409).json({ error: 'estado_invalido', estado: data.estado });
-    }
-
-    await ref.update({
-      estado: EST_LLAMADA.ACCEPTED,
-    });
-
-    res.json({
-      idLlamada,
-      canal: data.canal,
-    });
-  } catch (err) {
-    console.error('llamadas/aceptar', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Receptor rechaza timbre. */
-app.post('/llamadas/rechazar', authenticateToken, async (req, res) => {
-  try {
-    const uid = req.firebaseUid;
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    if (!idLlamada) {
-      return res.status(400).json({ error: 'idLlamada obligatorio' });
-    }
-    const ref = db.collection('llamadas').doc(idLlamada);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'llamada_no_encontrada' });
-    }
-    const data = snap.data();
-    if (data.idReceptor !== uid) {
-      return res.status(403).json({ error: 'solo_el_receptor_puede_rechazar' });
-    }
-    if (data.estado !== EST_LLAMADA.RINGING) {
-      return res.status(409).json({ error: 'estado_invalido', estado: data.estado });
-    }
-    await ref.update({
-      estado: EST_LLAMADA.REJECTED,
-      activa: false,
-    });
-    await limpiarPresenciaParticipantes(idLlamada);
-    res.json({ ok: true, idLlamada });
-  } catch (err) {
-    console.error('llamadas/rechazar', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Emisor cuelga antes de que contesten (sigue en ringing). */
-app.post('/llamadas/cancelar-emisor', authenticateToken, async (req, res) => {
-  try {
-    const uid = req.firebaseUid;
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    if (!idLlamada) {
-      return res.status(400).json({ error: 'idLlamada obligatorio' });
-    }
-    const ref = db.collection('llamadas').doc(idLlamada);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'llamada_no_encontrada' });
-    }
-    const data = snap.data();
-    if (data.idEmisor !== uid) {
-      return res.status(403).json({ error: 'solo_el_emisor_puede_cancelar' });
-    }
-    if (data.estado !== EST_LLAMADA.RINGING) {
-      return res.status(409).json({ error: 'estado_invalido', estado: data.estado });
-    }
-    await ref.update({
-      estado: EST_LLAMADA.ENDED,
-      activa: false,
-    });
-    await limpiarPresenciaParticipantes(idLlamada);
-    res.json({ ok: true, idLlamada });
-  } catch (err) {
-    console.error('llamadas/cancelar-emisor', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Cualquier participante cuelga llamada en curso o finaliza sesion. */
-app.post('/llamadas/finalizar', authenticateToken, async (req, res) => {
-  try {
-    const uid = req.firebaseUid;
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    if (!idLlamada) {
-      return res.status(400).json({ error: 'idLlamada obligatorio' });
-    }
-    const ref = db.collection('llamadas').doc(idLlamada);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'llamada_no_encontrada' });
-    }
-    const data = snap.data();
-    if (data.idEmisor !== uid && data.idReceptor !== uid) {
-      return res.status(403).json({ error: 'no_participante' });
-    }
-    await ref.update({
-      estado: EST_LLAMADA.ENDED,
-      activa: false,
-    });
-    await limpiarPresenciaParticipantes(idLlamada);
-    res.json({ ok: true, idLlamada });
-  } catch (err) {
-    console.error('llamadas/finalizar', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Timeout de timbre: solo el emisor y solo si sigue en ringing (sustituye logica en cliente). */
-app.post('/llamadas/marcar-perdida', authenticateToken, async (req, res) => {
-  try {
-    const uid = req.firebaseUid;
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    if (!idLlamada) {
-      return res.status(400).json({ error: 'idLlamada obligatorio' });
-    }
-    const ref = db.collection('llamadas').doc(idLlamada);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return res.status(404).json({ error: 'llamada_no_encontrada' });
-    }
-    const data = snap.data();
-    if (data.idEmisor !== uid) {
-      return res.status(403).json({ error: 'solo_el_emisor_puede_marcar_perdida' });
-    }
-    if (data.estado !== EST_LLAMADA.RINGING) {
-      return res.json({ ok: true, sin_cambios: true, estado: data.estado });
-    }
-    await ref.update({
-      estado: EST_LLAMADA.MISSED,
-      activa: false,
-    });
-    await limpiarPresenciaParticipantes(idLlamada);
-    res.json({ ok: true, idLlamada });
-  } catch (err) {
-    console.error('llamadas/marcar-perdida', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/** Compatibilidad: reenvia FCM (la ruta preferida es POST /llamadas/iniciar). */
-app.post('/llamadas/notificar-entrante', authenticateToken, async (req, res) => {
-  try {
-    const idReceptor = req.body?.idReceptor != null ? String(req.body.idReceptor).trim() : '';
-    const idLlamada = req.body?.idLlamada != null ? String(req.body.idLlamada).trim() : '';
-    const canal = req.body?.canal != null ? String(req.body.canal).trim() : '';
-    if (!idReceptor || !idLlamada || !canal) {
-      return res.status(400).json({ error: 'idReceptor, idLlamada y canal son obligatorios' });
-    }
-    validarNombreCanal(canal);
-    const fcmRes = await enviarFcmLlamadaEntrante(idReceptor, {
-      idLlamada,
-      canal,
-      idEmisor: req.firebaseUid,
-    });
-    res.json(fcmRes);
-  } catch (err) {
-    console.error('notificar-entrante', err);
-    if (err.code === 'BAD_CANAL') {
-      return res.status(400).json({ error: err.message });
-    }
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // Custom token para Firebase Client SDK (Firestore snapshots en Flutter)
 app.post('/auth/custom-token', authenticateToken, async (req, res) => {
   try {
@@ -639,6 +298,8 @@ app.post('/mensajes/conversaciones', authenticateToken, async (req, res) => {
       trabajadorUid,
       clienteNombre: nombreVisibleUsuario(clienteDoc),
       trabajadorNombre: nombreVisibleUsuario(trabajadorDoc),
+      clienteFoto: clienteDoc.foto || '',
+      trabajadorFoto: trabajadorDoc.foto || '',
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
     if (!existente.exists) {
@@ -671,6 +332,8 @@ app.get('/mensajes/conversaciones', authenticateToken, async (req, res) => {
         participantes: data.participantes,
         clienteUid: data.clienteUid,
         trabajadorUid: data.trabajadorUid,
+        clienteFoto: data.clienteFoto ?? '',
+        trabajadorFoto: data.trabajadorFoto ?? '',
         ultimoMensaje: data.ultimoMensaje ?? null,
         ultimoSenderUid: data.ultimoSenderUid ?? null,
         updatedAt: tsToIso(data.updatedAt),
@@ -684,12 +347,14 @@ app.get('/mensajes/conversaciones', authenticateToken, async (req, res) => {
       if (it.trabajadorUid) uidSet.add(it.trabajadorUid);
     }
     const nombrePorUid = {};
+    const fotoPorUid = {};
     await Promise.all(
       [...uidSet].map(async (uid) => {
         const udoc = await db.collection('usuarios').doc(uid).get();
         if (udoc.exists) {
           const d = udoc.data();
           nombrePorUid[uid] = (d.nombre && String(d.nombre).trim()) || d.email || uid;
+          fotoPorUid[uid] = d.foto || '';
         }
       }),
     );
@@ -698,6 +363,8 @@ app.get('/mensajes/conversaciones', authenticateToken, async (req, res) => {
       ...it,
       clienteNombre: it.clienteUid ? (nombrePorUid[it.clienteUid] ?? null) : null,
       trabajadorNombre: it.trabajadorUid ? (nombrePorUid[it.trabajadorUid] ?? null) : null,
+      clienteFoto: it.clienteUid ? (fotoPorUid[it.clienteUid] ?? it.clienteFoto ?? '') : '',
+      trabajadorFoto: it.trabajadorUid ? (fotoPorUid[it.trabajadorUid] ?? it.trabajadorFoto ?? '') : '',
     }));
     res.json(enriched);
   } catch (err) {
@@ -738,7 +405,12 @@ app.get('/mensajes/conversaciones/:conversationId/mensajes', authenticateToken, 
         id: doc.id,
         conversationId,
         senderUid: d.senderUid,
-        texto: d.texto,
+        tipo: d.tipo || 'texto',
+        texto: d.texto || '',
+        mediaUrl: d.mediaUrl || null,
+        latitud: d.latitud != null ? Number(d.latitud) : null,
+        longitud: d.longitud != null ? Number(d.longitud) : null,
+        duracionSegundos: d.duracionSegundos != null ? Number(d.duracionSegundos) : null,
         createdAt: tsToIso(d.createdAt),
       };
     });
@@ -753,10 +425,30 @@ app.get('/mensajes/conversaciones/:conversationId/mensajes', authenticateToken, 
 app.post('/mensajes/conversaciones/:conversationId', authenticateToken, async (req, res) => {
   const meUid = req.firebaseUid;
   const { conversationId } = req.params;
+  const tipo = (req.body?.tipo ?? 'texto').toString().trim();
+  const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).trim() : null;
+  const latitud = typeof req.body?.latitud === 'number' ? req.body.latitud : (req.body?.latitud != null ? parseFloat(req.body.latitud) : null);
+  const longitud = typeof req.body?.longitud === 'number' ? req.body.longitud : (req.body?.longitud != null ? parseFloat(req.body.longitud) : null);
+  const duracionSegundos = typeof req.body?.duracionSegundos === 'number' ? req.body.duracionSegundos : (req.body?.duracionSegundos != null ? parseInt(req.body.duracionSegundos, 10) : null);
   const texto = (req.body?.texto ?? '').toString().trim();
-  if (!texto) {
+
+  if (tipo === 'texto' && !texto) {
     return res.status(400).json({ error: 'texto es obligatorio' });
   }
+  if (tipo === 'imagen' && !mediaUrl) {
+    return res.status(400).json({ error: 'mediaUrl es obligatorio para imagen' });
+  }
+  if (tipo === 'audio' && !mediaUrl) {
+    return res.status(400).json({ error: 'mediaUrl es obligatorio para audio' });
+  }
+  if (tipo === 'ubicacion' && (latitud == null || longitud == null)) {
+    return res.status(400).json({ error: 'latitud y longitud son obligatorios para ubicacion' });
+  }
+
+  let preview = texto;
+  if (tipo === 'imagen') preview = '📷 Foto';
+  else if (tipo === 'audio') preview = '🎤 Mensaje de voz';
+  else if (tipo === 'ubicacion') preview = '📍 Ubicación';
 
   try {
     const convRef = db.collection('conversaciones').doc(conversationId);
@@ -769,14 +461,21 @@ app.post('/mensajes/conversaciones/:conversationId', authenticateToken, async (r
       return res.status(403).json({ error: 'No participas en esta conversacion' });
     }
 
-    const msgRef = await convRef.collection('mensajes').add({
+    const msgPayload = {
       senderUid: meUid,
+      tipo,
       texto,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
+    };
+    if (mediaUrl) msgPayload.mediaUrl = mediaUrl;
+    if (latitud != null) msgPayload.latitud = latitud;
+    if (longitud != null) msgPayload.longitud = longitud;
+    if (duracionSegundos != null) msgPayload.duracionSegundos = duracionSegundos;
+
+    const msgRef = await convRef.collection('mensajes').add(msgPayload);
 
     await convRef.update({
-      ultimoMensaje: texto,
+      ultimoMensaje: preview,
       ultimoSenderUid: meUid,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
