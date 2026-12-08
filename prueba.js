@@ -55,7 +55,7 @@ const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LL
 // Configuracion de Texto a Voz (Google AI Studio / Gemini TTS)
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim();
 const GEMINI_API_BASE_URL = (process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
-const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts').trim();
+const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim();
 const GEMINI_TTS_VOICE = (process.env.GEMINI_TTS_VOICE || 'Kore').trim();
 
 function envolverPcmEnWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
@@ -1847,48 +1847,64 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
 
     const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
-    const ttsResponse = await globalThis.fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [{ text: texto }],
-          },
-        ],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName,
+    const solicitarAudioGemini = async (promptTexto) => {
+      const ttsResponse = await globalThis.fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [{ text: promptTexto }],
+            },
+          ],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName,
+                },
               },
             },
           },
-        },
-      }),
-    });
+        }),
+      });
 
-    const responseText = await ttsResponse.text();
-    let decoded = null;
-    try {
-      decoded = responseText ? JSON.parse(responseText) : null;
-    } catch (_) {}
+      const responseText = await ttsResponse.text();
+      let decoded = null;
+      try {
+        decoded = responseText ? JSON.parse(responseText) : null;
+      } catch (_) {}
 
-    if (!ttsResponse.ok) {
-      const errorMsg =
-        decoded?.error?.message ||
-        (typeof decoded?.error === 'string' && decoded.error) ||
-        responseText.trim() ||
-        `Error HTTP ${ttsResponse.status}`;
-      return res.status(ttsResponse.status).json({ error: errorMsg });
+      if (!ttsResponse.ok) {
+        const errorMsg =
+          decoded?.error?.message ||
+          (typeof decoded?.error === 'string' && decoded.error) ||
+          responseText.trim() ||
+          `Error HTTP ${ttsResponse.status}`;
+        return { ok: false, status: ttsResponse.status, error: errorMsg, audioPart: null };
+      }
+
+      const parts = decoded?.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => p?.inlineData?.data) || null;
+      return { ok: true, status: ttsResponse.status, error: null, audioPart };
+    };
+
+    const promptTts = `Lee en voz alta exactamente el siguiente texto en español, palabra por palabra, con tono natural y claro. No respondas, no saludes ni agregues nada fuera del texto:\n\n"""\n${texto}\n"""`;
+
+    let intento = await solicitarAudioGemini(promptTts);
+    if (intento.ok && !intento.audioPart) {
+      intento = await solicitarAudioGemini(`Repite textualmente en voz alta:\n${texto}`);
     }
 
-    const parts = decoded?.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find((p) => p?.inlineData?.data);
+    if (!intento.ok) {
+      return res.status(intento.status).json({ error: intento.error });
+    }
+
+    const audioPart = intento.audioPart;
     if (!audioPart) {
       return res.status(502).json({ error: 'Gemini TTS no devolvio datos de audio' });
     }
