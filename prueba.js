@@ -1179,7 +1179,477 @@ app.get('/facturacion/facturapi/facturas/:id/xml', authenticateToken, ensureFact
   }
 });
 
-// --- Agente IA (modelo configurable via env, por defecto qwen3.8-27b) ---
+// --- Agente IA con herramientas Firebase bajo demanda y prompt interno condicional ---
+
+const _cacheMetaUsuarioIA = new Map();
+
+function normalizarTextoIA(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function serializarFechaIA(v) {
+  if (!v) return null;
+  if (typeof v?.toDate === 'function') {
+    try {
+      return v.toDate().toISOString();
+    } catch (_) {
+      return null;
+    }
+  }
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === 'string') return v;
+  return null;
+}
+
+function recortarTextoIA(v, max = 180) {
+  const s = String(v || '').trim();
+  if (s.length <= max) return s;
+  return `${s.slice(0, max)}...`;
+}
+
+async function obtenerMetaUsuarioIA(uid) {
+  const ahora = Date.now();
+  const cached = _cacheMetaUsuarioIA.get(uid);
+  if (cached && ahora - cached.ts < 60000) {
+    return cached.data;
+  }
+  try {
+    const snap = await db.collection('usuarios').doc(uid).get();
+    const d = snap.exists ? snap.data() || {} : {};
+    const data = {
+      uid,
+      nombre: d.nombre || 'Usuario',
+      rol: String(d.rol || 'cliente').toLowerCase(),
+      ciudad: d.ciudad || '',
+      categoria: d.categoria || '',
+    };
+    _cacheMetaUsuarioIA.set(uid, { ts: ahora, data });
+    return data;
+  } catch (_) {
+    return { uid, nombre: 'Usuario', rol: 'cliente', ciudad: '', categoria: '' };
+  }
+}
+
+function construirPromptInternoCondicional({ metaUsuario, prompt, historial }) {
+  const hoy = new Date().toISOString().slice(0, 10);
+  const textoReciente = [
+    ...(Array.isArray(historial) ? historial.slice(-3).map((m) => m?.content || '') : []),
+    prompt,
+  ].join(' ');
+  const norm = normalizarTextoIA(textoReciente);
+
+  const esTrabajador = metaUsuario.rol === 'trabajador';
+  const partes = [
+    `Eres Enigma, el asistente inteligente de Nexo. Hoy es ${hoy}.`,
+    `Usuario actual: ${metaUsuario.nombre} (rol: ${metaUsuario.rol}${metaUsuario.ciudad ? `, ciudad: ${metaUsuario.ciudad}` : ''}${esTrabajador && metaUsuario.categoria ? `, oficio: ${metaUsuario.categoria}` : ''}).`,
+    'Reglas base: responde siempre en español natural, breve y claro (optimizado para leerse en voz alta). Nunca inventes datos de usuarios, precios, citas, reseñas ni mensajes; si necesitas información real de la app, llama únicamente a la herramienta de Firebase adecuada. Si la pregunta es general y no requiere datos de la base, responde directo sin llamar herramientas. Nunca muestres UIDs ni JSON técnico al usuario.',
+  ];
+
+  // Prompt interno condicional según el rol
+  if (esTrabajador) {
+    partes.push(
+      'Contexto de rol Trabajador PRO: prioriza ayudar con solicitudes pendientes, agenda de servicios, clientes, portafolio, reputación y disponibilidad.'
+    );
+  } else {
+    partes.push(
+      'Contexto de rol Cliente: prioriza ayudar a encontrar y comparar especialistas, revisar reseñas/portafolio, dar seguimiento a citas y pagos.'
+    );
+  }
+
+  // Prompt interno condicional según el tema detectado en el mensaje
+  if (/(plomer|electri|carpint|pintor|cerraj|limpiez|jardin|mecanic|trabajador|especialista|profesional|mejor|resen|calific|tarifa|portafolio|categoria|oficio|buscar|recomiend)/.test(norm)) {
+    partes.push(
+      'Regla condicional (Especialistas): usa buscar_trabajadores o listar_categorias para encontrar opciones reales, y obtener_trabajador_detalle si preguntan por reseñas o portafolio de alguien específico. Destaca nombre, oficio, calificación y disponibilidad.'
+    );
+  }
+
+  if (/(cita|reserv|agenda|calendario|servicio|pendient|confirmad|curso|completad|pago|pagad|urgente|hoy|manana|proxim)/.test(norm)) {
+    partes.push(
+      'Regla condicional (Agenda/Citas): usa listar_mis_reservaciones para consultar las citas reales del usuario y resume estado, fecha, contraparte y estado de pago.'
+    );
+  }
+
+  if (/(mensaje|chat|conversacion|escrib|dijo|contesto|bandeja|habl)/.test(norm)) {
+    partes.push(
+      'Regla condicional (Mensajes): usa listar_mis_conversaciones para ver chats recientes o leer_mensajes_conversacion si piden leer o resumir lo que escribió un contacto específico.'
+    );
+  }
+
+  if (/(mi perfil|mis datos|mi cuenta|mi telefono|mi direccion|disponib|quien soy)/.test(norm)) {
+    partes.push(
+      'Regla condicional (Perfil): usa obtener_mi_perfil para consultar los datos exactos del usuario actual.'
+    );
+  }
+
+  return partes.join('\n');
+}
+
+const HERRAMIENTAS_FIREBASE_IA = [
+  {
+    type: 'function',
+    function: {
+      name: 'obtener_mi_perfil',
+      description: 'Obtiene los datos reales del perfil del usuario autenticado (nombre, rol, teléfono, ciudad, dirección, categoría, calificación, disponibilidad y biografía).',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'buscar_trabajadores',
+      description: 'Busca trabajadores/especialistas en Firebase por nombre, oficio/categoría o palabra clave. Devuelve una lista compacta ordenada por calificación.',
+      parameters: {
+        type: 'object',
+        properties: {
+          consulta: { type: 'string', description: 'Nombre del trabajador, oficio o palabra clave (opcional).' },
+          categoria: { type: 'string', description: 'Categoría exacta o parcial, por ejemplo Plomería, Electricidad (opcional).' },
+          solo_disponibles: { type: 'boolean', description: 'Si es true, filtra solo trabajadores disponibles.' },
+          limite: { type: 'integer', description: 'Máximo de resultados (1 a 8, por defecto 5).' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'obtener_trabajador_detalle',
+      description: 'Obtiene el perfil detallado de un trabajador específico, incluyendo su portafolio de proyectos y sus reseñas/calificaciones recientes.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nombre_o_uid: { type: 'string', description: 'Nombre o UID del trabajador a consultar.' },
+        },
+        required: ['nombre_o_uid'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listar_mis_reservaciones',
+      description: 'Lista las reservaciones/citas reales del usuario actual (como cliente o trabajador), con estado de trabajo, fecha, dirección, método de pago y si está pagado.',
+      parameters: {
+        type: 'object',
+        properties: {
+          estado: {
+            type: 'string',
+            description: 'Filtro opcional: pendiente, confirmado, en_curso, completado, cancelado o todos.',
+          },
+          limite: { type: 'integer', description: 'Máximo de citas a devolver (1 a 10, por defecto 8).' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listar_mis_conversaciones',
+      description: 'Lista las conversaciones de chat recientes del usuario con su último mensaje y nombre del contacto.',
+      parameters: {
+        type: 'object',
+        properties: {
+          limite: { type: 'integer', description: 'Máximo de conversaciones (1 a 8, por defecto 6).' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'leer_mensajes_conversacion',
+      description: 'Lee los últimos mensajes dentro de una conversación específica del usuario, buscando por nombre del contacto o conversation_id.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nombre_contacto: { type: 'string', description: 'Nombre del trabajador o cliente con quien es el chat.' },
+          conversation_id: { type: 'string', description: 'ID de la conversación si se conoce.' },
+          limite: { type: 'integer', description: 'Cantidad de mensajes recientes (1 a 12, por defecto 8).' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listar_categorias',
+      description: 'Lista las categorías y subcategorías de servicios disponibles en Nexo.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+];
+
+async function ejecutarHerramientaFirebaseIA(nombre, args, ctx) {
+  const { uid, rol } = ctx;
+  const params = args && typeof args === 'object' ? args : {};
+
+  switch (nombre) {
+    case 'obtener_mi_perfil': {
+      const snap = await db.collection('usuarios').doc(uid).get();
+      if (!snap.exists) return { encontrado: false };
+      const d = snap.data() || {};
+      return {
+        nombre: d.nombre || '',
+        rol: d.rol || 'cliente',
+        email: d.email || '',
+        telefono: d.telefono || '',
+        ciudad: d.ciudad || '',
+        direccion: d.direccion || '',
+        categoria: d.categoria || '',
+        subcategoria: d.subcategoria || '',
+        disponible: d.disponible !== false,
+        calificacion: d.calificacion ?? null,
+        numCalificaciones: d.numCalificaciones ?? 0,
+        bio: recortarTextoIA(d.bio || d.descripcion || '', 200),
+      };
+    }
+
+    case 'buscar_trabajadores': {
+      const q = normalizarTextoIA(params.consulta || '');
+      const cat = normalizarTextoIA(params.categoria || '');
+      const soloDisp = params.solo_disponibles === true;
+      const limite = Math.min(Math.max(Number(params.limite) || 5, 1), 8);
+
+      const snap = await db.collection('usuarios').where('rol', '==', 'trabajador').limit(60).get();
+      let lista = snap.docs.map((doc) => {
+        const d = doc.data() || {};
+        return {
+          uid: doc.id,
+          nombre: d.nombre || 'Especialista',
+          categoria: d.categoria || '',
+          subcategoria: d.subcategoria || '',
+          ciudad: d.ciudad || '',
+          calificacion: Number(d.calificacion ?? d.rating ?? 4.9),
+          numCalificaciones: Number(d.numCalificaciones ?? 0),
+          tarifaBase: d.tarifaBase ?? d.tarifa ?? null,
+          disponible: d.disponible !== false,
+          descripcion: recortarTextoIA(d.descripcion || d.bio || '', 120),
+          numProyectos: Array.isArray(d.proyectos) ? d.proyectos.length : 0,
+        };
+      });
+
+      if (soloDisp) {
+        lista = lista.filter((w) => w.disponible);
+      }
+      if (cat) {
+        lista = lista.filter(
+          (w) =>
+            normalizarTextoIA(w.categoria).includes(cat) ||
+            normalizarTextoIA(w.subcategoria).includes(cat)
+        );
+      }
+      if (q) {
+        lista = lista.filter(
+          (w) =>
+            normalizarTextoIA(w.nombre).includes(q) ||
+            normalizarTextoIA(w.categoria).includes(q) ||
+            normalizarTextoIA(w.subcategoria).includes(q) ||
+            normalizarTextoIA(w.descripcion).includes(q) ||
+            normalizarTextoIA(w.ciudad).includes(q)
+        );
+      }
+
+      lista.sort((a, b) => b.calificacion - a.calificacion);
+      return {
+        totalEncontrados: lista.length,
+        trabajadores: lista.slice(0, limite).map(({ uid: _omit, ...rest }) => rest),
+      };
+    }
+
+    case 'obtener_trabajador_detalle': {
+      const target = normalizarTextoIA(params.nombre_o_uid || '');
+      if (!target) return { error: 'Falta nombre_o_uid' };
+
+      let docSnap = await db.collection('usuarios').doc(String(params.nombre_o_uid)).get();
+      if (!docSnap.exists) {
+        const allSnap = await db.collection('usuarios').where('rol', '==', 'trabajador').limit(60).get();
+        docSnap = allSnap.docs.find((doc) =>
+          normalizarTextoIA(doc.data()?.nombre || '').includes(target)
+        );
+      }
+      if (!docSnap || !docSnap.exists) {
+        return { encontrado: false, mensaje: 'No se encontró ese trabajador.' };
+      }
+
+      const d = docSnap.data() || {};
+      const proyectos = Array.isArray(d.proyectos)
+        ? d.proyectos.slice(0, 4).map((p) => ({
+            titulo: p?.titulo || 'Proyecto',
+            costoRango: p?.costoRango || '',
+            descripcion: recortarTextoIA(p?.descripcion || '', 100),
+          }))
+        : [];
+
+      const resenasSnap = await db
+        .collection('usuarios')
+        .doc(docSnap.id)
+        .collection('resenas')
+        .limit(5)
+        .get();
+      const resenas = resenasSnap.docs.map((r) => {
+        const rd = r.data() || {};
+        return {
+          autor: rd.clienteNombre || rd.autorNombre || 'Cliente',
+          estrellas: rd.estrellas ?? rd.calificacion ?? null,
+          comentario: recortarTextoIA(rd.comentario || rd.texto || '', 140),
+        };
+      });
+
+      return {
+        encontrado: true,
+        nombre: d.nombre || '',
+        categoria: d.categoria || '',
+        subcategoria: d.subcategoria || '',
+        ciudad: d.ciudad || '',
+        calificacion: d.calificacion ?? d.rating ?? 4.9,
+        numCalificaciones: d.numCalificaciones ?? resenas.length,
+        tarifaBase: d.tarifaBase ?? d.tarifa ?? null,
+        disponible: d.disponible !== false,
+        descripcion: recortarTextoIA(d.descripcion || d.bio || '', 220),
+        proyectos,
+        resenas,
+      };
+    }
+
+    case 'listar_mis_reservaciones': {
+      const campoRol = rol === 'trabajador' ? 'trabajadorUid' : 'clienteUid';
+      const estadoFiltro = normalizarTextoIA(params.estado || 'todos');
+      const limite = Math.min(Math.max(Number(params.limite) || 8, 1), 10);
+
+      const snap = await db.collection('reservaciones').where(campoRol, '==', uid).limit(40).get();
+      let citas = snap.docs.map((doc) => {
+        const d = doc.data() || {};
+        return {
+          fecha: serializarFechaIA(d.fecha) || d.fecha || null,
+          estadoTrabajo: d.estadoTrabajo || 'pendiente',
+          pagado: d.pagado === true,
+          metodoPago: d.metodoPago || d.pago || 'Efectivo',
+          urgencia: d.urgencia || 'Normal',
+          contraparte: rol === 'trabajador' ? (d.clienteNombre || 'Cliente') : (d.trabajadorNombre || 'Trabajador'),
+          direccion: recortarTextoIA(d.direccion || '', 100),
+          detalle: recortarTextoIA(d.detalle || '', 120),
+        };
+      });
+
+      if (estadoFiltro && estadoFiltro !== 'todos') {
+        citas = citas.filter((c) => normalizarTextoIA(c.estadoTrabajo) === estadoFiltro);
+      }
+
+      citas.sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')));
+      return {
+        total: citas.length,
+        citas: citas.slice(0, limite),
+      };
+    }
+
+    case 'listar_mis_conversaciones': {
+      const limite = Math.min(Math.max(Number(params.limite) || 6, 1), 8);
+      const snap = await db
+        .collection('conversaciones')
+        .where('participantes', 'array-contains', uid)
+        .limit(20)
+        .get();
+
+      const convs = snap.docs.map((doc) => {
+        const d = doc.data() || {};
+        const contraparte =
+          rol === 'trabajador'
+            ? (d.clienteNombre || 'Cliente')
+            : (d.trabajadorNombre || 'Especialista');
+        return {
+          conversationId: doc.id,
+          contacto: contraparte,
+          ultimoMensaje: recortarTextoIA(d.ultimoMensaje || '', 120),
+          updatedAt: serializarFechaIA(d.updatedAt),
+        };
+      });
+
+      convs.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      return {
+        total: convs.length,
+        conversaciones: convs.slice(0, limite),
+      };
+    }
+
+    case 'leer_mensajes_conversacion': {
+      const limite = Math.min(Math.max(Number(params.limite) || 8, 1), 12);
+      let convId = String(params.conversation_id || '').trim();
+      const nombreContacto = normalizarTextoIA(params.nombre_contacto || '');
+
+      if (!convId && nombreContacto) {
+        const snapConvs = await db
+          .collection('conversaciones')
+          .where('participantes', 'array-contains', uid)
+          .limit(25)
+          .get();
+        const encontrada = snapConvs.docs.find((doc) => {
+          const d = doc.data() || {};
+          return (
+            normalizarTextoIA(d.trabajadorNombre || '').includes(nombreContacto) ||
+            normalizarTextoIA(d.clienteNombre || '').includes(nombreContacto)
+          );
+        });
+        if (encontrada) convId = encontrada.id;
+      }
+
+      if (!convId) {
+        return { encontrado: false, mensaje: 'No se encontró una conversación con ese contacto.' };
+      }
+
+      const convDoc = await db.collection('conversaciones').doc(convId).get();
+      if (!convDoc.exists) return { encontrado: false };
+      const convData = convDoc.data() || {};
+      const participantes = Array.isArray(convData.participantes) ? convData.participantes : [];
+      if (!participantes.includes(uid)) {
+        return { error: 'Sin permiso para leer esta conversación.' };
+      }
+
+      const msgsSnap = await db
+        .collection('conversaciones')
+        .doc(convId)
+        .collection('mensajes')
+        .orderBy('createdAt', 'desc')
+        .limit(limite)
+        .get();
+
+      const mensajes = msgsSnap.docs.reverse().map((m) => {
+        const md = m.data() || {};
+        return {
+          emisor: md.senderUid === uid ? 'yo' : 'contacto',
+          tipo: md.tipo || 'texto',
+          texto: recortarTextoIA(md.texto || md.text || '', 180),
+          fecha: serializarFechaIA(md.createdAt),
+        };
+      });
+
+      return {
+        contacto:
+          rol === 'trabajador'
+            ? (convData.clienteNombre || 'Cliente')
+            : (convData.trabajadorNombre || 'Especialista'),
+        mensajes,
+      };
+    }
+
+    case 'listar_categorias': {
+      const snap = await db.collection('categorias').limit(30).get();
+      const categorias = snap.docs.map((doc) => {
+        const d = doc.data() || {};
+        return {
+          nombre: d.nombre || doc.id,
+          subcategorias: Array.isArray(d.subcategorias) ? d.subcategorias.slice(0, 8) : [],
+        };
+      });
+      return { total: categorias.length, categorias };
+    }
+
+    default:
+      return { error: `Herramienta desconocida: ${nombre}` };
+  }
+}
 
 async function manejarSolicitudAgenteIA(req, res) {
   try {
@@ -1196,10 +1666,14 @@ async function manejarSolicitudAgenteIA(req, res) {
       return res.status(400).json({ error: 'El campo prompt es obligatorio' });
     }
 
-    const systemInstruction =
-      typeof req.body?.systemInstruction === 'string' && req.body.systemInstruction.trim()
-        ? req.body.systemInstruction.trim()
-        : 'Eres Enigma, el asistente inteligente de Nexo. Responde en español, breve, claro y accionable.';
+    const uid = req.firebaseUid;
+    const metaUsuario = await obtenerMetaUsuarioIA(uid);
+
+    const systemPromptCondicional = construirPromptInternoCondicional({
+      metaUsuario,
+      prompt,
+      historial: req.body?.historial,
+    });
 
     const temperatureRaw = Number(req.body?.temperature);
     const temperature = Number.isFinite(temperatureRaw)
@@ -1211,16 +1685,17 @@ async function manejarSolicitudAgenteIA(req, res) {
       ? Math.min(Math.round(maxTokensRaw), 4096)
       : 512;
 
-    const messages = [{ role: 'system', content: systemInstruction }];
+    const messages = [{ role: 'system', content: systemPromptCondicional }];
 
     if (Array.isArray(req.body?.historial)) {
-      const recientes = req.body.historial.slice(-12);
+      // Limitar a los últimos 8 mensajes para ahorrar tokens
+      const recientes = req.body.historial.slice(-8);
       for (const item of recientes) {
         if (!item || typeof item !== 'object') continue;
         const role = item.role === 'assistant' ? 'assistant' : 'user';
         const content = typeof item.content === 'string' ? item.content.trim() : '';
         if (content) {
-          messages.push({ role, content });
+          messages.push({ role, content: recortarTextoIA(content, 400) });
         }
       }
     }
@@ -1235,48 +1710,114 @@ async function manejarSolicitudAgenteIA(req, res) {
       headers.Authorization = `Bearer ${AI_API_KEY}`;
     }
 
-    const aiResponse = await globalThis.fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
+    const toolsUsed = [];
+    let usarTools = true;
+    let decodedFinal = null;
+    let contenidoFinal = '';
+
+    for (let ronda = 0; ronda < 3; ronda++) {
+      const bodyPayload = {
         model: AI_MODEL,
         messages,
         temperature,
         max_tokens: maxTokens,
-      }),
-    });
+      };
+      if (usarTools) {
+        bodyPayload.tools = HERRAMIENTAS_FIREBASE_IA;
+        bodyPayload.tool_choice = 'auto';
+      }
 
-    const responseText = await aiResponse.text();
-    let decoded = null;
-    try {
-      decoded = responseText ? JSON.parse(responseText) : null;
-    } catch (_) {}
+      const aiResponse = await globalThis.fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyPayload),
+      });
 
-    if (!aiResponse.ok) {
-      const errorMsg =
-        (typeof decoded?.error === 'string' && decoded.error) ||
-        decoded?.error?.message ||
-        decoded?.message ||
-        responseText.trim() ||
-        `Error HTTP ${aiResponse.status}`;
-      return res.status(aiResponse.status).json({ error: errorMsg });
+      const responseText = await aiResponse.text();
+      let decoded = null;
+      try {
+        decoded = responseText ? JSON.parse(responseText) : null;
+      } catch (_) {}
+
+      if (!aiResponse.ok) {
+        const errorMsg =
+          (typeof decoded?.error === 'string' && decoded.error) ||
+          decoded?.error?.message ||
+          decoded?.message ||
+          responseText.trim() ||
+          `Error HTTP ${aiResponse.status}`;
+
+        // Si el proveedor/modelo rechaza tool calling, reintentar sin tools limpiamente
+        if (usarTools && aiResponse.status === 400 && /tool|function/i.test(errorMsg)) {
+          usarTools = false;
+          continue;
+        }
+        return res.status(aiResponse.status).json({ error: errorMsg });
+      }
+
+      decodedFinal = decoded;
+      const msg = decoded?.choices?.[0]?.message;
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+
+      if (usarTools && toolCalls.length > 0 && ronda < 2) {
+        messages.push({
+          role: 'assistant',
+          content: msg.content || null,
+          tool_calls: toolCalls,
+        });
+
+        const resultados = await Promise.all(
+          toolCalls.slice(0, 4).map(async (tc) => {
+            const fnName = tc?.function?.name || '';
+            let fnArgs = {};
+            try {
+              fnArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+            } catch (_) {}
+
+            toolsUsed.push(fnName);
+            let resultado;
+            try {
+              resultado = await ejecutarHerramientaFirebaseIA(fnName, fnArgs, metaUsuario);
+            } catch (toolErr) {
+              resultado = { error: toolErr.message };
+            }
+
+            let serialized = JSON.stringify(resultado);
+            if (serialized.length > 3500) {
+              serialized = `${serialized.slice(0, 3500)}..."}`;
+            }
+
+            return {
+              role: 'tool',
+              tool_call_id: tc.id,
+              name: fnName,
+              content: serialized,
+            };
+          })
+        );
+
+        messages.push(...resultados);
+        continue;
+      }
+
+      contenidoFinal =
+        msg?.content ??
+        decoded?.choices?.[0]?.text ??
+        decoded?.text ??
+        decoded?.response ??
+        '';
+      break;
     }
 
-    const contenido =
-      decoded?.choices?.[0]?.message?.content ??
-      decoded?.choices?.[0]?.text ??
-      decoded?.text ??
-      decoded?.response ??
-      '';
-
-    const textoLimpio = limpiarRespuestaIA(contenido);
+    const textoLimpio = limpiarRespuestaIA(contenidoFinal);
     if (!textoLimpio) {
       return res.status(502).json({ error: 'El modelo de IA devolvio una respuesta vacia' });
     }
 
     return res.json({
       text: textoLimpio,
-      model: decoded?.model || AI_MODEL,
+      model: decodedFinal?.model || AI_MODEL,
+      toolsUsed,
     });
   } catch (err) {
     console.error('ia/chat error', err);
