@@ -47,16 +47,79 @@ const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 const FACTURAPI_API_KEY = process.env.FACTURAPI_API_KEY || process.env.FACTURAPI_SECRET_KEY || '';
 const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.facturapi.io/v2').replace(/\/$/, '');
 
-// Configuracion de IA por variables de entorno (compatible OpenAI Chat Completions)
-const AI_API_URL = (process.env.AI_API_URL || process.env.IA_API_URL || process.env.LLM_API_URL || '').replace(/\/$/, '');
-const AI_API_KEY = process.env.AI_API_KEY || process.env.IA_API_KEY || process.env.LLM_API_KEY || '';
-const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LLM_MODEL || 'qwen/qwen3.8-27b').trim();
+function parsearListaModelos(raw, fallbackLista) {
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parsed.length > 0) {
+      return [...new Set(parsed)];
+    }
+  }
+  return [...fallbackLista];
+}
 
-// Configuracion de Texto a Voz (Google AI Studio / Gemini TTS)
+function crearRotadorModelos(modelos) {
+  let indice = -1;
+  const enfriamientoHasta = new Map();
+
+  return {
+    obtenerOrdenIntentos() {
+      if (!modelos.length) return [];
+      indice = (indice + 1) % modelos.length;
+      const ordenCircular = [];
+      for (let i = 0; i < modelos.length; i++) {
+        ordenCircular.push(modelos[(indice + i) % modelos.length]);
+      }
+
+      const ahora = Date.now();
+      const disponibles = [];
+      const enEnfriamiento = [];
+      for (const m of ordenCircular) {
+        const hasta = enfriamientoHasta.get(m) || 0;
+        if (hasta <= ahora) {
+          disponibles.push(m);
+        } else {
+          enEnfriamiento.push({ m, hasta });
+        }
+      }
+      enEnfriamiento.sort((a, b) => a.hasta - b.hasta);
+      return [...disponibles, ...enEnfriamiento.map((item) => item.m)];
+    },
+
+    marcarFallo(modelo, status) {
+      let ms = 30000;
+      if (status === 429 || status === 503) {
+        ms = 60000;
+      } else if (status === 404) {
+        ms = 600000;
+      }
+      enfriamientoHasta.set(modelo, Date.now() + ms);
+    },
+  };
+}
+
+// Configuracion de Google AI Studio / Gemini (Chat + Texto a Voz con rotacion de modelos)
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim();
 const GEMINI_API_BASE_URL = (process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
-const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim();
+const GEMINI_TTS_MODELS = parsearListaModelos(process.env.GEMINI_TTS_MODELS, [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-3.1-flash-tts',
+  'gemini-2.5-flash-tts',
+]);
 const GEMINI_TTS_VOICE = (process.env.GEMINI_TTS_VOICE || 'Kore').trim();
+
+// Configuracion de IA por variables de entorno (Google AI Studio compatible OpenAI)
+const AI_API_URL = (process.env.AI_API_URL || process.env.IA_API_URL || process.env.LLM_API_URL || `${GEMINI_API_BASE_URL}/openai`).replace(/\/$/, '');
+const AI_MODELS = parsearListaModelos(process.env.AI_MODELS, [
+  'gemini-3.5-flash-lite',
+  'gemma-4-31b-it',
+]);
+
+const rotadorChatIA = crearRotadorModelos(AI_MODELS);
+const rotadorTtsIA = crearRotadorModelos(GEMINI_TTS_MODELS);
 
 function envolverPcmEnWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
   const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
@@ -84,6 +147,9 @@ function envolverPcmEnWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPe
 function resolverUrlChatIA() {
   if (!AI_API_URL) return '';
   if (AI_API_URL.endsWith('/chat/completions')) return AI_API_URL;
+  if (/generativelanguage\.googleapis\.com\/v\d[^/]*$/i.test(AI_API_URL)) {
+    return `${AI_API_URL}/openai/chat/completions`;
+  }
   return `${AI_API_URL}/chat/completions`;
 }
 
@@ -1654,11 +1720,14 @@ async function ejecutarHerramientaFirebaseIA(nombre, args, ctx) {
 async function manejarSolicitudAgenteIA(req, res) {
   try {
     const endpoint = resolverUrlChatIA();
+    if (!GEMINI_API_KEY) {
+      return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY en las variables de entorno' });
+    }
     if (!endpoint) {
       return res.status(500).json({ error: 'Falta configurar AI_API_URL en las variables de entorno' });
     }
-    if (!AI_MODEL) {
-      return res.status(500).json({ error: 'Falta configurar AI_MODEL en las variables de entorno' });
+    if (AI_MODELS.length === 0) {
+      return res.status(500).json({ error: 'Falta configurar AI_MODELS en las variables de entorno' });
     }
 
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
@@ -1685,7 +1754,7 @@ async function manejarSolicitudAgenteIA(req, res) {
       ? Math.min(Math.round(maxTokensRaw), 4096)
       : 512;
 
-    const messages = [{ role: 'system', content: systemPromptCondicional }];
+    const baseMessages = [{ role: 'system', content: systemPromptCondicional }];
 
     if (Array.isArray(req.body?.historial)) {
       // Limitar a los últimos 8 mensajes para ahorrar tokens
@@ -1695,130 +1764,157 @@ async function manejarSolicitudAgenteIA(req, res) {
         const role = item.role === 'assistant' ? 'assistant' : 'user';
         const content = typeof item.content === 'string' ? item.content.trim() : '';
         if (content) {
-          messages.push({ role, content: recortarTextoIA(content, 400) });
+          baseMessages.push({ role, content: recortarTextoIA(content, 400) });
         }
       }
     }
 
-    messages.push({ role: 'user', content: prompt });
+    baseMessages.push({ role: 'user', content: prompt });
 
     const headers = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      Authorization: `Bearer ${GEMINI_API_KEY}`,
     };
-    if (AI_API_KEY) {
-      headers.Authorization = `Bearer ${AI_API_KEY}`;
-    }
 
-    const toolsUsed = [];
-    let usarTools = true;
-    let decodedFinal = null;
-    let contenidoFinal = '';
+    const ordenModelos = rotadorChatIA.obtenerOrdenIntentos();
+    let ultimoError = { status: 502, error: 'Ningun modelo de IA respondio' };
 
-    for (let ronda = 0; ronda < 3; ronda++) {
-      const bodyPayload = {
-        model: AI_MODEL,
-        messages,
-        temperature,
-        max_tokens: maxTokens,
-      };
-      if (usarTools) {
-        bodyPayload.tools = HERRAMIENTAS_FIREBASE_IA;
-        bodyPayload.tool_choice = 'auto';
-      }
+    for (const modeloActual of ordenModelos) {
+      const messages = baseMessages.map((m) => ({ ...m }));
+      const toolsUsed = [];
+      let usarTools = true;
+      let decodedFinal = null;
+      let contenidoFinal = '';
+      let rotarSiguiente = false;
 
-      const aiResponse = await globalThis.fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(bodyPayload),
-      });
-
-      const responseText = await aiResponse.text();
-      let decoded = null;
-      try {
-        decoded = responseText ? JSON.parse(responseText) : null;
-      } catch (_) {}
-
-      if (!aiResponse.ok) {
-        const errorMsg =
-          (typeof decoded?.error === 'string' && decoded.error) ||
-          decoded?.error?.message ||
-          decoded?.message ||
-          responseText.trim() ||
-          `Error HTTP ${aiResponse.status}`;
-
-        // Si el proveedor/modelo rechaza tool calling, reintentar sin tools limpiamente
-        if (usarTools && aiResponse.status === 400 && /tool|function/i.test(errorMsg)) {
-          usarTools = false;
-          continue;
+      for (let ronda = 0; ronda < 3; ronda++) {
+        const bodyPayload = {
+          model: modeloActual,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+        };
+        if (usarTools) {
+          bodyPayload.tools = HERRAMIENTAS_FIREBASE_IA;
+          bodyPayload.tool_choice = 'auto';
         }
-        return res.status(aiResponse.status).json({ error: errorMsg });
-      }
 
-      decodedFinal = decoded;
-      const msg = decoded?.choices?.[0]?.message;
-      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-
-      if (usarTools && toolCalls.length > 0 && ronda < 2) {
-        messages.push({
-          role: 'assistant',
-          content: msg.content || null,
-          tool_calls: toolCalls,
+        const aiResponse = await globalThis.fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyPayload),
         });
 
-        const resultados = await Promise.all(
-          toolCalls.slice(0, 4).map(async (tc) => {
-            const fnName = tc?.function?.name || '';
-            let fnArgs = {};
-            try {
-              fnArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
-            } catch (_) {}
+        const responseText = await aiResponse.text();
+        let decoded = null;
+        try {
+          decoded = responseText ? JSON.parse(responseText) : null;
+        } catch (_) {}
 
-            toolsUsed.push(fnName);
-            let resultado;
-            try {
-              resultado = await ejecutarHerramientaFirebaseIA(fnName, fnArgs, metaUsuario);
-            } catch (toolErr) {
-              resultado = { error: toolErr.message };
-            }
+        if (!aiResponse.ok) {
+          const errorMsg =
+            (typeof decoded?.error === 'string' && decoded.error) ||
+            decoded?.error?.message ||
+            decoded?.message ||
+            responseText.trim() ||
+            `Error HTTP ${aiResponse.status}`;
 
-            let serialized = JSON.stringify(resultado);
-            if (serialized.length > 3500) {
-              serialized = `${serialized.slice(0, 3500)}..."}`;
-            }
+          // Si el proveedor/modelo rechaza tool calling, reintentar sin tools limpiamente
+          if (usarTools && aiResponse.status === 400 && /tool|function/i.test(errorMsg)) {
+            usarTools = false;
+            continue;
+          }
 
-            return {
-              role: 'tool',
-              tool_call_id: tc.id,
-              name: fnName,
-              content: serialized,
-            };
-          })
-        );
+          if (
+            aiResponse.status === 429 ||
+            aiResponse.status === 404 ||
+            aiResponse.status === 503 ||
+            aiResponse.status >= 500
+          ) {
+            rotadorChatIA.marcarFallo(modeloActual, aiResponse.status);
+            console.warn(
+              `[IA Chat] Modelo ${modeloActual} devolvio ${aiResponse.status} (${errorMsg}). Rotando al siguiente...`
+            );
+            ultimoError = { status: aiResponse.status, error: errorMsg };
+            rotarSiguiente = true;
+            break;
+          }
 
-        messages.push(...resultados);
+          return res.status(aiResponse.status).json({ error: errorMsg });
+        }
+
+        decodedFinal = decoded;
+        const msg = decoded?.choices?.[0]?.message;
+        const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+
+        if (usarTools && toolCalls.length > 0 && ronda < 2) {
+          messages.push({
+            role: 'assistant',
+            content: msg.content || null,
+            tool_calls: toolCalls,
+          });
+
+          const resultados = await Promise.all(
+            toolCalls.slice(0, 4).map(async (tc) => {
+              const fnName = tc?.function?.name || '';
+              let fnArgs = {};
+              try {
+                fnArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+              } catch (_) {}
+
+              toolsUsed.push(fnName);
+              let resultado;
+              try {
+                resultado = await ejecutarHerramientaFirebaseIA(fnName, fnArgs, metaUsuario);
+              } catch (toolErr) {
+                resultado = { error: toolErr.message };
+              }
+
+              let serialized = JSON.stringify(resultado);
+              if (serialized.length > 3500) {
+                serialized = `${serialized.slice(0, 3500)}..."}`;
+              }
+
+              return {
+                role: 'tool',
+                tool_call_id: tc.id,
+                name: fnName,
+                content: serialized,
+              };
+            })
+          );
+
+          messages.push(...resultados);
+          continue;
+        }
+
+        contenidoFinal =
+          msg?.content ??
+          decoded?.choices?.[0]?.text ??
+          decoded?.text ??
+          decoded?.response ??
+          '';
+        break;
+      }
+
+      if (rotarSiguiente) {
         continue;
       }
 
-      contenidoFinal =
-        msg?.content ??
-        decoded?.choices?.[0]?.text ??
-        decoded?.text ??
-        decoded?.response ??
-        '';
-      break;
+      const textoLimpio = limpiarRespuestaIA(contenidoFinal);
+      if (textoLimpio) {
+        return res.json({
+          text: textoLimpio,
+          model: decodedFinal?.model || modeloActual,
+          toolsUsed,
+        });
+      }
+
+      ultimoError = { status: 502, error: `El modelo ${modeloActual} devolvio una respuesta vacia` };
     }
 
-    const textoLimpio = limpiarRespuestaIA(contenidoFinal);
-    if (!textoLimpio) {
-      return res.status(502).json({ error: 'El modelo de IA devolvio una respuesta vacia' });
-    }
-
-    return res.json({
-      text: textoLimpio,
-      model: decodedFinal?.model || AI_MODEL,
-      toolsUsed,
-    });
+    return res.status(ultimoError.status).json({ error: ultimoError.error });
   } catch (err) {
     console.error('ia/chat error', err);
     return res.status(500).json({ error: err.message });
@@ -1845,9 +1941,8 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
         ? req.body.voice.trim()
         : GEMINI_TTS_VOICE;
 
-    const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-
-    const solicitarAudioGemini = async (promptTexto) => {
+    const solicitarAudioGemini = async (modeloTts, promptTexto) => {
+      const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(modeloTts)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
       const ttsResponse = await globalThis.fetch(url, {
         method: 'POST',
         headers: {
@@ -1894,41 +1989,49 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
     };
 
     const promptTts = `Lee en voz alta exactamente el siguiente texto en español, palabra por palabra, con tono natural y claro. No respondas, no saludes ni agregues nada fuera del texto:\n\n"""\n${texto}\n"""`;
+    const ordenModelos = rotadorTtsIA.obtenerOrdenIntentos();
+    let ultimoError = { status: 502, error: 'Ningun modelo TTS devolvio audio' };
 
-    let intento = await solicitarAudioGemini(promptTts);
-    if (intento.ok && !intento.audioPart) {
-      intento = await solicitarAudioGemini(`Repite textualmente en voz alta:\n${texto}`);
+    for (const modeloActual of ordenModelos) {
+      let intento = await solicitarAudioGemini(modeloActual, promptTts);
+      if (intento.ok && !intento.audioPart) {
+        intento = await solicitarAudioGemini(modeloActual, `Repite textualmente en voz alta:\n${texto}`);
+      }
+
+      if (intento.ok && intento.audioPart) {
+        const audioPart = intento.audioPart;
+        const rawBase64 = audioPart.inlineData.data;
+        const rawMime = String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000');
+
+        let finalBuffer = Buffer.from(rawBase64, 'base64');
+        let finalMime = rawMime;
+
+        // Convertir PCM crudo (audio/L16) a WAV estandar reproducible en Web, Android e iOS
+        if (rawMime.toLowerCase().includes('l16') || rawMime.toLowerCase().includes('pcm')) {
+          const rateMatch = rawMime.match(/rate=(\d+)/i);
+          const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+          finalBuffer = envolverPcmEnWav(finalBuffer, Number.isFinite(sampleRate) ? sampleRate : 24000);
+          finalMime = 'audio/wav';
+        }
+
+        return res.json({
+          audioBase64: finalBuffer.toString('base64'),
+          mimeType: finalMime,
+          model: modeloActual,
+          voice: voiceName,
+        });
+      }
+
+      const statusFallo = intento.status || 502;
+      const errorFallo = intento.error || 'Gemini TTS no devolvio datos de audio';
+      rotadorTtsIA.marcarFallo(modeloActual, statusFallo);
+      console.warn(
+        `[IA TTS] Modelo ${modeloActual} fallo (${statusFallo}: ${errorFallo}). Rotando al siguiente...`
+      );
+      ultimoError = { status: statusFallo, error: errorFallo };
     }
 
-    if (!intento.ok) {
-      return res.status(intento.status).json({ error: intento.error });
-    }
-
-    const audioPart = intento.audioPart;
-    if (!audioPart) {
-      return res.status(502).json({ error: 'Gemini TTS no devolvio datos de audio' });
-    }
-
-    const rawBase64 = audioPart.inlineData.data;
-    const rawMime = String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000');
-
-    let finalBuffer = Buffer.from(rawBase64, 'base64');
-    let finalMime = rawMime;
-
-    // Convertir PCM crudo (audio/L16) a WAV estandar reproducible en Web, Android e iOS
-    if (rawMime.toLowerCase().includes('l16') || rawMime.toLowerCase().includes('pcm')) {
-      const rateMatch = rawMime.match(/rate=(\d+)/i);
-      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-      finalBuffer = envolverPcmEnWav(finalBuffer, Number.isFinite(sampleRate) ? sampleRate : 24000);
-      finalMime = 'audio/wav';
-    }
-
-    return res.json({
-      audioBase64: finalBuffer.toString('base64'),
-      mimeType: finalMime,
-      model: GEMINI_TTS_MODEL,
-      voice: voiceName,
-    });
+    return res.status(ultimoError.status).json({ error: ultimoError.error });
   } catch (err) {
     console.error('ia/tts error', err);
     return res.status(500).json({ error: err.message });
