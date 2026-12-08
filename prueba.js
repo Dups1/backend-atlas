@@ -44,28 +44,27 @@ console.log('B2 config:', {
 });
 
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
-const GROQ_BASE_URL = process.env.GROQ_BASE_URL ? process.env.GROQ_BASE_URL.replace(/\/$/, '') : '';
-const GROQ_MODEL = process.env.GROQ_MODEL || '';
 const FACTURAPI_API_KEY = process.env.FACTURAPI_API_KEY || process.env.FACTURAPI_SECRET_KEY || '';
 const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.facturapi.io/v2').replace(/\/$/, '');
-function validarConfigGroq() {
-  const errores = [];
 
-  if (!GROQ_BASE_URL) {
-    errores.push('GROQ_BASE_URL');
-  }
+// Configuracion de IA por variables de entorno (compatible OpenAI Chat Completions)
+const AI_API_URL = (process.env.AI_API_URL || process.env.IA_API_URL || process.env.LLM_API_URL || '').replace(/\/$/, '');
+const AI_API_KEY = process.env.AI_API_KEY || process.env.IA_API_KEY || process.env.LLM_API_KEY || '';
+const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LLM_MODEL || 'qwen3.8-27b').trim();
 
-  if (!GROQ_MODEL) {
-    errores.push('GROQ_MODEL');
-  }
-
-  if (errores.length > 0) {
-    throw new Error(`Faltan variables obligatorias de Groq: ${errores.join(', ')}`);
-  }
+function resolverUrlChatIA() {
+  if (!AI_API_URL) return '';
+  if (AI_API_URL.endsWith('/chat/completions')) return AI_API_URL;
+  return `${AI_API_URL}/chat/completions`;
 }
 
-validarConfigGroq();
+function limpiarRespuestaIA(texto) {
+  if (!texto) return '';
+  // Remover etiquetas <think>...</think> que pueden emitir modelos Qwen3
+  return String(texto)
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+}
 
 const firebaseAuthUrl = (path) => {
   if (!FIREBASE_API_KEY) return '';
@@ -173,50 +172,6 @@ function nombreVisibleUsuario(doc) {
   if (n) return n;
   if (doc.email) return String(doc.email);
   return null;
-}
-
-function extraerTextoTranscripcionGroq(payload) {
-  if (!payload || typeof payload !== 'object') return '';
-  const texto = payload.text != null ? String(payload.text).trim() : '';
-  if (texto) return texto;
-
-  const segmentos = payload.segments;
-  if (!Array.isArray(segmentos)) return '';
-
-  return segmentos
-    .map((segmento) => {
-      if (!segmento || typeof segmento !== 'object') return '';
-      return segmento.text != null ? String(segmento.text).trim() : '';
-    })
-    .filter(Boolean)
-    .join(' ')
-    .trim();
-}
-
-function extraerMensajeErrorGroq(body, statusCode) {
-  try {
-    const decoded = JSON.parse(body);
-    if (decoded && typeof decoded === 'object') {
-      if (typeof decoded.error === 'string' && decoded.error.trim()) {
-        return `Groq ${statusCode}: ${decoded.error.trim()}`;
-      }
-
-      const error = decoded.error;
-      if (error && typeof error === 'object') {
-        const mensaje = error.message ?? error.detail ?? error.code;
-        if (mensaje != null && String(mensaje).trim()) {
-          return `Groq ${statusCode}: ${String(mensaje).trim()}`;
-        }
-      }
-
-      if (typeof decoded.message === 'string' && decoded.message.trim()) {
-        return `Groq ${statusCode}: ${decoded.message.trim()}`;
-      }
-    }
-  } catch (_) {}
-
-  const texto = String(body ?? '').trim();
-  return texto ? `Groq ${statusCode}: ${texto}` : `Groq ${statusCode}`;
 }
 
 // Custom token para Firebase Client SDK (Firestore snapshots en Flutter)
@@ -446,9 +401,9 @@ app.post('/mensajes/conversaciones/:conversationId', authenticateToken, async (r
   }
 
   let preview = texto;
-  if (tipo === 'imagen') preview = '📷 Foto';
-  else if (tipo === 'audio') preview = '🎤 Mensaje de voz';
-  else if (tipo === 'ubicacion') preview = '📍 Ubicación';
+  if (tipo === 'imagen') preview = 'Foto';
+  else if (tipo === 'audio') preview = 'Mensaje de voz';
+  else if (tipo === 'ubicacion') preview = 'Ubicación';
 
   try {
     const convRef = db.collection('conversaciones').doc(conversationId);
@@ -1195,61 +1150,113 @@ app.get('/facturacion/facturapi/facturas/:id/xml', authenticateToken, ensureFact
   }
 });
 
-// --- Laboratorio (transcripcion por backend + Groq) ---
+// --- Agente IA (modelo configurable via env, por defecto qwen3.8-27b) ---
 
-app.post('/laboratorio/transcribir', authenticateToken, upload.single('file'), async (req, res) => {
+async function manejarSolicitudAgenteIA(req, res) {
   try {
-    if (!GROQ_API_KEY) {
-      return res.status(500).json({ error: 'Falta GROQ_API_KEY' });
+    const endpoint = resolverUrlChatIA();
+    if (!endpoint) {
+      return res.status(500).json({ error: 'Falta configurar AI_API_URL en las variables de entorno' });
     }
-    if (!req.file) {
-      return res.status(400).json({ error: 'No se recibio archivo' });
-    }
-    if (typeof FormData === 'undefined' || typeof Blob === 'undefined') {
-      return res.status(500).json({ error: 'El runtime no soporta subida multipart hacia Groq' });
+    if (!AI_MODEL) {
+      return res.status(500).json({ error: 'Falta configurar AI_MODEL en las variables de entorno' });
     }
 
-    const formData = new FormData();
-    formData.append(
-      'file',
-      new Blob([req.file.buffer], { type: req.file.mimetype || 'application/octet-stream' }),
-      req.file.originalname || 'audio.wav',
-    );
-    formData.append('model', GROQ_MODEL);
-    formData.append('temperature', '0');
-    formData.append('response_format', 'verbose_json');
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt) {
+      return res.status(400).json({ error: 'El campo prompt es obligatorio' });
+    }
 
-    const groqResponse = await fetch(`${GROQ_BASE_URL}/audio/transcriptions`, {
+    const systemInstruction =
+      typeof req.body?.systemInstruction === 'string' && req.body.systemInstruction.trim()
+        ? req.body.systemInstruction.trim()
+        : 'Eres Enigma, el asistente inteligente de Nexo. Responde en español, breve, claro y accionable.';
+
+    const temperatureRaw = Number(req.body?.temperature);
+    const temperature = Number.isFinite(temperatureRaw)
+      ? Math.min(Math.max(temperatureRaw, 0), 2)
+      : 0.2;
+
+    const maxTokensRaw = Number(req.body?.maxOutputTokens ?? req.body?.maxTokens);
+    const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0
+      ? Math.min(Math.round(maxTokensRaw), 4096)
+      : 512;
+
+    const messages = [{ role: 'system', content: systemInstruction }];
+
+    if (Array.isArray(req.body?.historial)) {
+      const recientes = req.body.historial.slice(-12);
+      for (const item of recientes) {
+        if (!item || typeof item !== 'object') continue;
+        const role = item.role === 'assistant' ? 'assistant' : 'user';
+        const content = typeof item.content === 'string' ? item.content.trim() : '';
+        if (content) {
+          messages.push({ role, content });
+        }
+      }
+    }
+
+    messages.push({ role: 'user', content: prompt });
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (AI_API_KEY) {
+      headers.Authorization = `Bearer ${AI_API_KEY}`;
+    }
+
+    const aiResponse = await globalThis.fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${GROQ_API_KEY}`,
-      },
-      body: formData,
+      headers,
+      body: JSON.stringify({
+        model: AI_MODEL,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+      }),
     });
 
-    const responseText = await groqResponse.text();
-    if (!groqResponse.ok) {
-      return res.status(groqResponse.status).json({
-        error: extraerMensajeErrorGroq(responseText, groqResponse.status),
-      });
-    }
-
-    let decoded;
+    const responseText = await aiResponse.text();
+    let decoded = null;
     try {
-      decoded = JSON.parse(responseText);
-    } catch (err) {
-      return res.status(502).json({ error: 'Respuesta invalida de Groq' });
+      decoded = responseText ? JSON.parse(responseText) : null;
+    } catch (_) {}
+
+    if (!aiResponse.ok) {
+      const errorMsg =
+        (typeof decoded?.error === 'string' && decoded.error) ||
+        decoded?.error?.message ||
+        decoded?.message ||
+        responseText.trim() ||
+        `Error HTTP ${aiResponse.status}`;
+      return res.status(aiResponse.status).json({ error: errorMsg });
     }
 
-    res.json({
-      text: extraerTextoTranscripcionGroq(decoded),
-      model: GROQ_MODEL,
+    const contenido =
+      decoded?.choices?.[0]?.message?.content ??
+      decoded?.choices?.[0]?.text ??
+      decoded?.text ??
+      decoded?.response ??
+      '';
+
+    const textoLimpio = limpiarRespuestaIA(contenido);
+    if (!textoLimpio) {
+      return res.status(502).json({ error: 'El modelo de IA devolvio una respuesta vacia' });
+    }
+
+    return res.json({
+      text: textoLimpio,
+      model: decoded?.model || AI_MODEL,
     });
   } catch (err) {
-    console.error('laboratorio/transcribir', err);
-    res.status(500).json({ error: err.message });
+    console.error('ia/chat error', err);
+    return res.status(500).json({ error: err.message });
   }
-});
+}
+
+app.post('/ia/chat', authenticateToken, manejarSolicitudAgenteIA);
+app.post('/laboratorio/vertex', authenticateToken, manejarSolicitudAgenteIA);
 
 // --- Rutas Backblaze B2 ---
 
