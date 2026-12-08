@@ -52,6 +52,35 @@ const AI_API_URL = (process.env.AI_API_URL || process.env.IA_API_URL || process.
 const AI_API_KEY = process.env.AI_API_KEY || process.env.IA_API_KEY || process.env.LLM_API_KEY || '';
 const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LLM_MODEL || 'qwen3.8-27b').trim();
 
+// Configuracion de Texto a Voz (Google AI Studio / Gemini TTS)
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim();
+const GEMINI_API_BASE_URL = (process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts').trim();
+const GEMINI_TTS_VOICE = (process.env.GEMINI_TTS_VOICE || 'Kore').trim();
+
+function envolverPcmEnWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const dataSize = pcmBuffer.length;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // Subchunk1Size (PCM)
+  header.writeUInt16LE(1, 20); // AudioFormat (1 = PCM)
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcmBuffer]);
+}
+
 function resolverUrlChatIA() {
   if (!AI_API_URL) return '';
   if (AI_API_URL.endsWith('/chat/completions')) return AI_API_URL;
@@ -1257,6 +1286,97 @@ async function manejarSolicitudAgenteIA(req, res) {
 
 app.post('/ia/chat', authenticateToken, manejarSolicitudAgenteIA);
 app.post('/laboratorio/vertex', authenticateToken, manejarSolicitudAgenteIA);
+
+// --- Texto a Voz (Google AI Studio / Gemini TTS) ---
+app.post('/ia/tts', authenticateToken, async (req, res) => {
+  try {
+    if (!GEMINI_API_KEY) {
+      return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY en las variables de entorno' });
+    }
+
+    const texto = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!texto) {
+      return res.status(400).json({ error: 'El campo text es obligatorio' });
+    }
+
+    const voiceName =
+      typeof req.body?.voice === 'string' && req.body.voice.trim()
+        ? req.body.voice.trim()
+        : GEMINI_TTS_VOICE;
+
+    const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+    const ttsResponse = await globalThis.fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [{ text: texto }],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName,
+              },
+            },
+          },
+        },
+      }),
+    });
+
+    const responseText = await ttsResponse.text();
+    let decoded = null;
+    try {
+      decoded = responseText ? JSON.parse(responseText) : null;
+    } catch (_) {}
+
+    if (!ttsResponse.ok) {
+      const errorMsg =
+        decoded?.error?.message ||
+        (typeof decoded?.error === 'string' && decoded.error) ||
+        responseText.trim() ||
+        `Error HTTP ${ttsResponse.status}`;
+      return res.status(ttsResponse.status).json({ error: errorMsg });
+    }
+
+    const parts = decoded?.candidates?.[0]?.content?.parts || [];
+    const audioPart = parts.find((p) => p?.inlineData?.data);
+    if (!audioPart) {
+      return res.status(502).json({ error: 'Gemini TTS no devolvio datos de audio' });
+    }
+
+    const rawBase64 = audioPart.inlineData.data;
+    const rawMime = String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000');
+
+    let finalBuffer = Buffer.from(rawBase64, 'base64');
+    let finalMime = rawMime;
+
+    // Convertir PCM crudo (audio/L16) a WAV estandar reproducible en Web, Android e iOS
+    if (rawMime.toLowerCase().includes('l16') || rawMime.toLowerCase().includes('pcm')) {
+      const rateMatch = rawMime.match(/rate=(\d+)/i);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      finalBuffer = envolverPcmEnWav(finalBuffer, Number.isFinite(sampleRate) ? sampleRate : 24000);
+      finalMime = 'audio/wav';
+    }
+
+    return res.json({
+      audioBase64: finalBuffer.toString('base64'),
+      mimeType: finalMime,
+      model: GEMINI_TTS_MODEL,
+      voice: voiceName,
+    });
+  } catch (err) {
+    console.error('ia/tts error', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 // --- Rutas Backblaze B2 ---
 
