@@ -1333,15 +1333,25 @@ function construirPromptInternoCondicional({ metaUsuario, prompt, historial }) {
     );
   }
 
-  if (/(cita|reserv|agenda|calendario|servicio|pendient|confirmad|curso|completad|pago|pagad|urgente|hoy|manana|proxim)/.test(norm)) {
+  if (/(cita|reserv|agenda|calendario|servicio|pendient|confirmad|curso|completad|pago|pagad|urgente|hoy|manana|proxim|agendar|solicitud)/.test(norm)) {
     partes.push(
-      'Regla condicional (Agenda/Citas): usa listar_mis_reservaciones para consultar las citas reales del usuario y resume estado, fecha, contraparte y estado de pago.'
+      'Regla condicional (Agenda/Citas): usa listar_mis_reservaciones para consultar las citas reales del usuario y resume estado, fecha, contraparte y estado de pago. ' +
+      'Si el usuario (rol cliente) pide AGENDAR o hacer una SOLICITUD de cita desde aquí (ej. "agéndame una cita con Luis"): ' +
+      '1) verifica si ya tienes trabajador (nombre o UID), fecha/hora (convierte fechas relativas usando la fecha de hoy) y detalle del servicio; ' +
+      '2) si falta alguno de esos datos, pregúntalo brevemente antes de llamar a crear_reservacion_firebase; ' +
+      '3) cuando ya los tengas (de este turno o del historial reciente), llama SIEMPRE a crear_reservacion_firebase para guardarla directo en Firebase (y no abras irAReserva con ejecutar_accion_app); ' +
+      '4) si hay varios trabajadores con ese nombre, pide aclaración.'
     );
   }
 
-  if (/(mensaje|chat|conversacion|escrib|dijo|contesto|bandeja|habl)/.test(norm)) {
+  if (/(mand|envi|dile|avisa|mensaje|chat|conversacion|escrib|dijo|contesto|bandeja|habl)/.test(norm)) {
     partes.push(
-      'Regla condicional (Mensajes): usa listar_mis_conversaciones para ver chats recientes o leer_mensajes_conversacion si piden leer o resumir lo que escribió un contacto específico.'
+      'Regla condicional (Mensajes): usa listar_mis_conversaciones o leer_mensajes_conversacion para consultar chats. ' +
+      'Si el usuario quiere ENVIAR un mensaje desde aquí (ej. "mándale un mensaje a Luis"): ' +
+      '1) si solo dijo el destinatario pero NO dijo qué escribirle, NO envíes nada aún; pregúntale brevemente qué mensaje quiere enviarle; ' +
+      '2) cuando ya tengas destinatario (de este turno o del historial reciente) y contenido (ej. "dile que lo cito a las 5 en el centro"), llama SIEMPRE a enviar_mensaje_firebase con nombre_destinatario y el texto natural del mensaje; ' +
+      '3) si hay varios contactos con ese nombre, pide aclaración; ' +
+      '4) no llames a ejecutar_accion_app con enviarMensaje si ya lo enviaste por enviar_mensaje_firebase.'
     );
   }
 
@@ -1444,6 +1454,85 @@ const HERRAMIENTAS_FIREBASE_IA = [
       name: 'listar_categorias',
       description: 'Lista las categorías y subcategorías de servicios disponibles en Nexo.',
       parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'enviar_mensaje_firebase',
+      description: 'Envía un mensaje de texto real directamente en Firebase al chat con un trabajador o cliente desde la terminal de Enigma. Si la conversación no existe, la crea automáticamente. Úsala solo cuando ya tengas tanto el destinatario como el texto del mensaje.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nombre_destinatario: {
+            type: 'string',
+            description: 'Nombre del trabajador o cliente destinatario (ej. "Luis").',
+          },
+          destinatario_uid: {
+            type: 'string',
+            description: 'UID del destinatario si ya se conoce (opcional).',
+          },
+          conversation_id: {
+            type: 'string',
+            description: 'ID de conversación existente si ya se conoce (opcional).',
+          },
+          texto: {
+            type: 'string',
+            description: 'Texto natural exacto del mensaje a enviar en el chat.',
+          },
+        },
+        required: ['texto'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'crear_reservacion_firebase',
+      description: 'Crea una solicitud de agenda o reservación real directamente en Firebase para un cliente hacia un trabajador desde la terminal de Enigma. Úsala cuando ya tengas al trabajador, la fecha/hora y el detalle del servicio.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nombre_trabajador: {
+            type: 'string',
+            description: 'Nombre del trabajador o especialista a reservar (ej. "Luis").',
+          },
+          trabajador_uid: {
+            type: 'string',
+            description: 'UID del trabajador si ya se conoce (opcional).',
+          },
+          fecha: {
+            type: 'string',
+            description: 'Fecha y hora solicitada en formato claro (ej. "2026-12-09 16:00").',
+          },
+          detalle: {
+            type: 'string',
+            description: 'Descripción breve del trabajo o servicio solicitado.',
+          },
+          direccion: {
+            type: 'string',
+            description: 'Dirección del servicio (opcional; si se omite se usa la del perfil del cliente).',
+          },
+          referencias: {
+            type: 'string',
+            description: 'Referencias de ubicación (opcional).',
+          },
+          telefono: {
+            type: 'string',
+            description: 'Teléfono de contacto (opcional; si se omite se usa el del perfil del cliente).',
+          },
+          urgencia: {
+            type: 'string',
+            enum: ['Normal', 'Urgente'],
+            description: 'Nivel de urgencia (por defecto "Normal").',
+          },
+          metodo_pago: {
+            type: 'string',
+            description: 'Método de pago: "Efectivo", "Tarjeta" o "Transferencia" (por defecto "Efectivo").',
+          },
+        },
+        required: ['fecha', 'detalle'],
+      },
     },
   },
   {
@@ -1757,6 +1846,304 @@ async function ejecutarHerramientaFirebaseIA(nombre, args, ctx) {
         };
       });
       return { total: categorias.length, categorias };
+    }
+
+    case 'enviar_mensaje_firebase': {
+      const textoMsg = String(params.texto || '').trim();
+      if (!textoMsg) {
+        return { enviado: false, error: 'Falta el texto del mensaje a enviar.' };
+      }
+
+      const rolYo = normalizeRol(rol);
+      let convId = String(params.conversation_id || '').trim();
+      let destUid = String(params.destinatario_uid || '').trim();
+      const nombreObj = String(params.nombre_destinatario || '').trim();
+      const nombreObjNorm = normalizarTextoIA(nombreObj);
+
+      let convRef = null;
+      let destinatarioNombre = '';
+
+      if (convId) {
+        convRef = db.collection('conversaciones').doc(convId);
+        const convSnap = await convRef.get();
+        if (!convSnap.exists) {
+          return { enviado: false, error: 'No se encontró la conversación indicada.' };
+        }
+        const convData = convSnap.data() || {};
+        if (!assertParticipant(convData, uid)) {
+          return { enviado: false, error: 'No participas en esa conversación.' };
+        }
+        destinatarioNombre =
+          rolYo === 'trabajador'
+            ? (convData.clienteNombre || 'Cliente')
+            : (convData.trabajadorNombre || 'Especialista');
+      } else {
+        if (!destUid && nombreObjNorm) {
+          // 1) Buscar primero en conversaciones existentes del usuario
+          const convsSnap = await db
+            .collection('conversaciones')
+            .where('participantes', 'array-contains', uid)
+            .limit(50)
+            .get();
+
+          const convMatches = [];
+          for (const doc of convsSnap.docs) {
+            const d = doc.data() || {};
+            const contraparte =
+              rolYo === 'trabajador'
+                ? (d.clienteNombre || '')
+                : (d.trabajadorNombre || '');
+            if (normalizarTextoIA(contraparte).includes(nombreObjNorm)) {
+              convMatches.push({
+                conversationId: doc.id,
+                nombre: contraparte || 'Contacto',
+              });
+            }
+          }
+
+          if (convMatches.length === 1) {
+            convId = convMatches[0].conversationId;
+            convRef = db.collection('conversaciones').doc(convId);
+            destinatarioNombre = convMatches[0].nombre;
+          } else if (convMatches.length > 1) {
+            return {
+              enviado: false,
+              ambiguo: true,
+              opciones: convMatches.slice(0, 5).map((m) => m.nombre),
+              mensaje: `Encontré varios chats que coinciden con "${nombreObj}": ${convMatches.slice(0, 5).map((m) => m.nombre).join(', ')}.`,
+            };
+          } else {
+            // 2) Buscar en usuarios del rol contrario (cliente <-> trabajador)
+            const rolBuscado = rolYo === 'cliente' ? 'trabajador' : 'cliente';
+            const usersSnap = await db.collection('usuarios').limit(150).get();
+            const userMatches = [];
+            for (const doc of usersSnap.docs) {
+              if (doc.id === uid) continue;
+              const u = doc.data() || {};
+              if (normalizeRol(u.rol) !== rolBuscado) continue;
+              const nombreVis = nombreVisibleUsuario(u) || u.nombre || '';
+              if (normalizarTextoIA(nombreVis).includes(nombreObjNorm)) {
+                userMatches.push({ uid: doc.id, doc: u, nombre: nombreVis });
+              }
+            }
+
+            if (userMatches.length === 0) {
+              return {
+                enviado: false,
+                error: `No encontré ningún contacto llamado "${nombreObj}".`,
+              };
+            }
+            if (userMatches.length > 1) {
+              return {
+                enviado: false,
+                ambiguo: true,
+                opciones: userMatches.slice(0, 5).map((u) => u.nombre),
+                mensaje: `Encontré varios usuarios llamados "${nombreObj}": ${userMatches.slice(0, 5).map((u) => u.nombre).join(', ')}.`,
+              };
+            }
+            destUid = userMatches[0].uid;
+            destinatarioNombre = userMatches[0].nombre;
+          }
+        }
+
+        if (!convRef) {
+          if (!destUid) {
+            return {
+              enviado: false,
+              error: 'Indica el nombre o ID del destinatario para enviar el mensaje.',
+            };
+          }
+
+          const [yoSnap, otroSnap] = await Promise.all([
+            db.collection('usuarios').doc(uid).get(),
+            db.collection('usuarios').doc(destUid).get(),
+          ]);
+          if (!yoSnap.exists || !otroSnap.exists) {
+            return { enviado: false, error: 'Usuario destino no encontrado.' };
+          }
+
+          const yoDoc = yoSnap.data() || {};
+          const otroDoc = otroSnap.data() || {};
+          const rolYoDoc = normalizeRol(yoDoc.rol);
+          const rolOtroDoc = normalizeRol(otroDoc.rol);
+          const okPair =
+            (rolYoDoc === 'cliente' && rolOtroDoc === 'trabajador') ||
+            (rolYoDoc === 'trabajador' && rolOtroDoc === 'cliente');
+          if (!okPair) {
+            return {
+              enviado: false,
+              error: 'Solo se permiten conversaciones entre cliente y trabajador.',
+            };
+          }
+
+          convId = makeConversationId(uid, destUid);
+          convRef = db.collection('conversaciones').doc(convId);
+          const existente = await convRef.get();
+          const clienteUid = rolYoDoc === 'cliente' ? uid : destUid;
+          const trabajadorUid = rolYoDoc === 'trabajador' ? uid : destUid;
+          const clienteDoc = rolYoDoc === 'cliente' ? yoDoc : otroDoc;
+          const trabajadorDoc = rolYoDoc === 'trabajador' ? yoDoc : otroDoc;
+          destinatarioNombre =
+            destinatarioNombre || nombreVisibleUsuario(otroDoc) || 'Contacto';
+
+          const payloadConv = {
+            participantes: [uid, destUid],
+            clienteUid,
+            trabajadorUid,
+            clienteNombre: nombreVisibleUsuario(clienteDoc),
+            trabajadorNombre: nombreVisibleUsuario(trabajadorDoc),
+            clienteFoto: clienteDoc.foto || '',
+            trabajadorFoto: trabajadorDoc.foto || '',
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+          if (!existente.exists) {
+            payloadConv.creado = admin.firestore.FieldValue.serverTimestamp();
+          }
+          await convRef.set(payloadConv, { merge: true });
+        }
+      }
+
+      const msgRef = await convRef.collection('mensajes').add({
+        senderUid: uid,
+        tipo: 'texto',
+        texto: textoMsg,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      await convRef.update({
+        ultimoMensaje: textoMsg,
+        ultimoSenderUid: uid,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      return {
+        enviado: true,
+        destinatario: destinatarioNombre,
+        conversationId: convId,
+        mensajeId: msgRef.id,
+        texto: textoMsg,
+      };
+    }
+
+    case 'crear_reservacion_firebase': {
+      const yoDoc = await fetchUsuarioDoc(uid);
+      if (!yoDoc) {
+        return { creada: false, error: 'No se encontró tu perfil de usuario.' };
+      }
+      if (normalizeRol(yoDoc.rol) !== 'cliente') {
+        return {
+          creada: false,
+          error: 'Solo una cuenta de cliente puede crear solicitudes de agenda.',
+        };
+      }
+
+      const fecha = String(params.fecha || '').trim();
+      const detalle = String(params.detalle || '').trim();
+      if (!fecha || !detalle) {
+        return {
+          creada: false,
+          error: 'Necesito la fecha/hora y el detalle del servicio para crear la solicitud.',
+        };
+      }
+
+      let trabUid = String(params.trabajador_uid || '').trim();
+      let trabDoc = null;
+      const nombreTrab = String(params.nombre_trabajador || '').trim();
+      const nombreTrabNorm = normalizarTextoIA(nombreTrab);
+
+      if (trabUid) {
+        if (trabUid === uid) {
+          return { creada: false, error: 'No puedes reservarte a ti mismo.' };
+        }
+        trabDoc = await fetchUsuarioDoc(trabUid);
+        if (!trabDoc || normalizeRol(trabDoc.rol) !== 'trabajador') {
+          return { creada: false, error: 'El usuario indicado no es un trabajador válido.' };
+        }
+      } else if (nombreTrabNorm) {
+        const usersSnap = await db.collection('usuarios').limit(150).get();
+        const matches = [];
+        for (const doc of usersSnap.docs) {
+          if (doc.id === uid) continue;
+          const u = doc.data() || {};
+          if (normalizeRol(u.rol) !== 'trabajador') continue;
+          const nombreVis = nombreVisibleUsuario(u) || u.nombre || '';
+          if (normalizarTextoIA(nombreVis).includes(nombreTrabNorm)) {
+            matches.push({
+              uid: doc.id,
+              doc: u,
+              nombre: nombreVis,
+              categoria: u.categoria || u.subcategoria || '',
+            });
+          }
+        }
+
+        if (matches.length === 0) {
+          return {
+            creada: false,
+            error: `No encontré ningún trabajador llamado "${nombreTrab}".`,
+          };
+        }
+        if (matches.length > 1) {
+          return {
+            creada: false,
+            ambiguo: true,
+            opciones: matches
+              .slice(0, 5)
+              .map((m) => (m.categoria ? `${m.nombre} (${m.categoria})` : m.nombre)),
+            mensaje: `Encontré varios trabajadores llamados "${nombreTrab}": ${matches
+              .slice(0, 5)
+              .map((m) => (m.categoria ? `${m.nombre} (${m.categoria})` : m.nombre))
+              .join(', ')}.`,
+          };
+        }
+
+        trabUid = matches[0].uid;
+        trabDoc = matches[0].doc;
+      } else {
+        return {
+          creada: false,
+          error: 'Indica el nombre o ID del trabajador para agendar la solicitud.',
+        };
+      }
+
+      const direccion = String(params.direccion || yoDoc.direccion || yoDoc.ciudad || '').trim();
+      const referencias = String(params.referencias || '').trim();
+      const telefono = String(params.telefono || yoDoc.telefono || '').trim();
+      const urgencia = String(params.urgencia || 'Normal').trim() || 'Normal';
+      const metodoPago = String(params.metodo_pago || 'Efectivo').trim() || 'Efectivo';
+
+      const payload = {
+        clienteUid: uid,
+        trabajadorUid: trabUid,
+        clienteNombre: nombreVisibleUsuario(yoDoc),
+        trabajadorNombre: nombreVisibleUsuario(trabDoc),
+        fecha,
+        direccion,
+        referencias,
+        telefono,
+        detalle,
+        urgencia,
+        metodoPago,
+        pago: metodoPago,
+        estadoTrabajo: ESTADO_TRABAJO.PENDIENTE,
+        pagado: false,
+        pagadoEn: null,
+        creado: admin.firestore.FieldValue.serverTimestamp(),
+        actualizado: admin.firestore.FieldValue.serverTimestamp(),
+      };
+
+      const ref = await db.collection('reservaciones').add(payload);
+      return {
+        creada: true,
+        reservacionId: ref.id,
+        trabajador: payload.trabajadorNombre,
+        fecha: payload.fecha,
+        detalle: payload.detalle,
+        direccion: payload.direccion,
+        urgencia: payload.urgencia,
+        metodoPago: payload.metodoPago,
+        estadoTrabajo: payload.estadoTrabajo,
+      };
     }
 
     default:
