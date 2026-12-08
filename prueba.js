@@ -50,12 +50,12 @@ const FACTURAPI_BASE_URL = (process.env.FACTURAPI_BASE_URL || 'https://www.factu
 // Configuracion de IA por variables de entorno (compatible OpenAI Chat Completions)
 const AI_API_URL = (process.env.AI_API_URL || process.env.IA_API_URL || process.env.LLM_API_URL || '').replace(/\/$/, '');
 const AI_API_KEY = process.env.AI_API_KEY || process.env.IA_API_KEY || process.env.LLM_API_KEY || '';
-const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LLM_MODEL || 'qwen3.8-27b').trim();
+const AI_MODEL = (process.env.AI_MODEL || process.env.IA_MODEL || process.env.LLM_MODEL || 'qwen/qwen3.8-27b').trim();
 
 // Configuracion de Texto a Voz (Google AI Studio / Gemini TTS)
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim();
 const GEMINI_API_BASE_URL = (process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
-const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim();
+const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim();
 const GEMINI_TTS_VOICE = (process.env.GEMINI_TTS_VOICE || 'Kore').trim();
 
 function envolverPcmEnWav(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
