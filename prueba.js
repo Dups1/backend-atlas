@@ -1312,7 +1312,7 @@ function construirPromptInternoCondicional({ metaUsuario, prompt, historial }) {
   const partes = [
     `Eres Enigma, el asistente inteligente de Nexo. Hoy es ${hoy}.`,
     `Usuario actual: ${metaUsuario.nombre} (rol: ${metaUsuario.rol}${metaUsuario.ciudad ? `, ciudad: ${metaUsuario.ciudad}` : ''}${esTrabajador && metaUsuario.categoria ? `, oficio: ${metaUsuario.categoria}` : ''}).`,
-    'Reglas base: responde siempre en español natural, breve y claro (optimizado para leerse en voz alta). Nunca inventes datos de usuarios, precios, citas, reseñas ni mensajes; si necesitas información real de la app, llama únicamente a la herramienta de Firebase adecuada. Si la pregunta es general y no requiere datos de la base, responde directo sin llamar herramientas. Nunca muestres UIDs ni JSON técnico al usuario.',
+    'Reglas base: responde siempre en español natural, breve y claro (optimizado para leerse en voz alta). Nunca inventes datos de usuarios, precios, citas, reseñas ni mensajes; si necesitas información real de la app, llama únicamente a la herramienta de Firebase adecuada. Cuando el usuario dé una orden o comando sobre la app (navegar a una pantalla, cambiar tema, buscar especialistas, abrir chat, escribir o enviar un mensaje en el chat, gestionar citas, cambiar disponibilidad, reservar, actualizar perfil o cerrar sesión), llama SIEMPRE a ejecutar_accion_app con la acción y parámetros adecuados antes de responder. Si la pregunta es general y no requiere datos ni acción, responde directo. Nunca muestres UIDs ni JSON técnico al usuario.',
   ];
 
   // Prompt interno condicional según el rol
@@ -1444,6 +1444,53 @@ const HERRAMIENTAS_FIREBASE_IA = [
       name: 'listar_categorias',
       description: 'Lista las categorías y subcategorías de servicios disponibles en Nexo.',
       parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ejecutar_accion_app',
+      description: 'Ejecuta una acción o comando en la interfaz de la app Nexo (navegación, tema, búsqueda, chat, citas, disponibilidad, reserva, perfil o sesión). Úsala siempre que el usuario pida hacer algo en la app.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'irAInicio',
+              'regresar',
+              'irACalendario',
+              'irAMensajes',
+              'irAlPerfil',
+              'irAConfiguracion',
+              'irACuenta',
+              'irAAcerca',
+              'irAMetodosPago',
+              'irAPortafolio',
+              'irAReserva',
+              'irAChat',
+              'cambiarSeccion',
+              'escribirEnChat',
+              'enviarEnChat',
+              'enviarMensaje',
+              'cambiarTema',
+              'cambiarDisponibilidad',
+              'consultarCitas',
+              'gestionarCita',
+              'buscar',
+              'actualizarPerfil',
+              'cerrarSesion',
+              'ayudaEnigma',
+            ],
+            description: 'Nombre exacto de la acción de la app a ejecutar.',
+          },
+          params: {
+            type: 'object',
+            description: 'Parámetros opcionales según la acción (ej. {"tema":"oscuro"}, {"query":"plomero"}, {"nombre":"Juan"}, {"mensaje":"Hola"}, {"disponible":true}, {"reservationId":"...","decision":"aceptar"}).',
+          },
+        },
+        required: ['action'],
+      },
     },
   },
 ];
@@ -1783,6 +1830,7 @@ async function manejarSolicitudAgenteIA(req, res) {
     for (const modeloActual of ordenModelos) {
       const messages = baseMessages.map((m) => ({ ...m }));
       const toolsUsed = [];
+      const commands = [];
       let usarTools = true;
       let decodedFinal = null;
       let contenidoFinal = '';
@@ -1865,10 +1913,24 @@ async function manejarSolicitudAgenteIA(req, res) {
 
               toolsUsed.push(fnName);
               let resultado;
-              try {
-                resultado = await ejecutarHerramientaFirebaseIA(fnName, fnArgs, metaUsuario);
-              } catch (toolErr) {
-                resultado = { error: toolErr.message };
+              if (fnName === 'ejecutar_accion_app') {
+                const actionName = typeof fnArgs?.action === 'string' ? fnArgs.action.trim() : '';
+                const actionParams =
+                  fnArgs?.params && typeof fnArgs.params === 'object' && !Array.isArray(fnArgs.params)
+                    ? fnArgs.params
+                    : {};
+                if (actionName) {
+                  commands.push({ action: actionName, params: actionParams });
+                  resultado = { ok: true, queued: true, action: actionName, params: actionParams };
+                } else {
+                  resultado = { ok: false, error: 'Falta action en ejecutar_accion_app' };
+                }
+              } else {
+                try {
+                  resultado = await ejecutarHerramientaFirebaseIA(fnName, fnArgs, metaUsuario);
+                } catch (toolErr) {
+                  resultado = { error: toolErr.message };
+                }
               }
 
               let serialized = JSON.stringify(resultado);
@@ -1906,6 +1968,7 @@ async function manejarSolicitudAgenteIA(req, res) {
       if (textoLimpio) {
         return res.json({
           text: textoLimpio,
+          commands,
           model: decodedFinal?.model || modeloActual,
           toolsUsed,
         });
@@ -1941,7 +2004,7 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
         ? req.body.voice.trim()
         : GEMINI_TTS_VOICE;
 
-    const solicitarAudioGemini = async (modeloTts, promptTexto) => {
+    const solicitarAudioGemini = async (modeloTts, textoPlano) => {
       const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(modeloTts)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
       const ttsResponse = await globalThis.fetch(url, {
         method: 'POST',
@@ -1952,7 +2015,7 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
         body: JSON.stringify({
           contents: [
             {
-              parts: [{ text: promptTexto }],
+              parts: [{ text: textoPlano }],
             },
           ],
           generationConfig: {
@@ -1988,15 +2051,11 @@ app.post('/ia/tts', authenticateToken, async (req, res) => {
       return { ok: true, status: ttsResponse.status, error: null, audioPart };
     };
 
-    const promptTts = `Lee en voz alta exactamente el siguiente texto en español, palabra por palabra, con tono natural y claro. No respondas, no saludes ni agregues nada fuera del texto:\n\n"""\n${texto}\n"""`;
     const ordenModelos = rotadorTtsIA.obtenerOrdenIntentos();
     let ultimoError = { status: 502, error: 'Ningun modelo TTS devolvio audio' };
 
     for (const modeloActual of ordenModelos) {
-      let intento = await solicitarAudioGemini(modeloActual, promptTts);
-      if (intento.ok && !intento.audioPart) {
-        intento = await solicitarAudioGemini(modeloActual, `Repite textualmente en voz alta:\n${texto}`);
-      }
+      const intento = await solicitarAudioGemini(modeloActual, texto);
 
       if (intento.ok && intento.audioPart) {
         const audioPart = intento.audioPart;
